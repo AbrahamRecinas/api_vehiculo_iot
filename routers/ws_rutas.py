@@ -51,7 +51,14 @@ async def cancelar_demo(id_vehiculo: int):
         raise HTTPException(status_code=400, detail="No hay ninguna DEMO activa para cancelar.")
     
     tarea.cancel()
-    return {"mensaje": "Solicitud de cancelación de DEMO enviada."}
+    
+    # CORRECCIÓN AQUÍ: id_vehiculo en lugar de id
+    await manager.broadcast_to_vehiculo(id_vehiculo, {
+        "evento": "FIN_DEMO",
+        "timestamp": datetime.now().isoformat()
+    })
+    
+    return {"mensaje": "Solicitud de cancelación de DEMO enviada y hardware detenido."}
 
 async def ejecutar_secuencia_demo(id_vehiculo: int, movimientos: list):
     try:
