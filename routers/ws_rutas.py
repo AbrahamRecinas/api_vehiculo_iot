@@ -44,12 +44,14 @@ async def websocket_endpoint(
             raw_token = auth_header[7:].strip()
 
     if not raw_token:
+        await websocket.accept()
         await websocket.close(code=4401, reason="Token JWT requerido")
         return
 
     try:
         current_user = auth_service.validate_token_and_load_user(raw_token, expected_type="ACCESS")
     except HTTPException as exc:
+        await websocket.accept()
         await websocket.close(code=4401, reason=str(exc.detail)[:120])
         return
 
@@ -62,6 +64,7 @@ async def websocket_endpoint(
         )
     except HTTPException as exc:
         code = 4404 if exc.status_code == 404 else 4403
+        await websocket.accept()
         await websocket.close(code=code, reason=str(exc.detail)[:120])
         return
 

@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends
+from typing import Optional
+from fastapi import APIRouter, Body, Depends
 
 from core.deps import get_current_user
 from schemas.auth import LoginRequest, LogoutRequest, RefreshRequest, TokenResponse
@@ -22,7 +23,7 @@ def refresh(req: RefreshRequest):
 
 @router.post("/logout")
 def logout(
-    req: LogoutRequest | None = None,
+    req: Optional[LogoutRequest] = Body(default=None),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Revoca el token actual (y refresh_token opcional) registrándolo en `tokens_revocados`."""
