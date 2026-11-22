@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from starlette.concurrency import run_in_threadpool
 
 from core.config import settings
 from core.deps import get_current_user, require_roles
@@ -9,8 +10,13 @@ from database import get_db_connection
 from routers.ws_rutas import cancelar_demo_si_activa
 from schemas.comandos import ComandoBase, ComandoUpdate, MovimientoRequest
 from schemas.demos import DemoBase, DemoUpdate, MovimientoDemoBase, ReordenarMovimientosRequest
-from schemas.vehiculos import AsignarPropietarioRequest, VehiculoBase, VehiculoUpdate
-from services import authz_service, db_services
+from schemas.vehiculos import (
+    AsignarPropietarioRequest,
+    ModoExhibicionRequest,
+    VehiculoBase,
+    VehiculoUpdate,
+)
+from services import authz_service, db_services, invitado_service
 from services.auditoria_service import registrar_auditoria
 from services.auth_service import CurrentUser
 from ws_manager import manager
@@ -73,13 +79,25 @@ async def registrar_movimiento(
     - Si es DETENER (código físico 12), cancela cualquier DEMO activa con prioridad absoluta.
     - Registra el `id_comando` lógico en `historial_comandos` y emite el payload WSS congelado.
     """
-    _, comando = authz_service.assert_command_execution_allowed(
-        current_user, id_vehiculo, req.id_comando
+    _, comando = await run_in_threadpool(
+        authz_service.assert_command_execution_allowed,
+        current_user,
+        id_vehiculo,
+        req.id_comando,
     )
 
     codigo_fisico = int(comando["codigo_fisico"])
     codigo_logico = int(comando["codigo"])
     duracion_ms = int(comando["duracion_ms"]) if comando["duracion_ms"] is not None else 0
+
+    if current_user.rol == "USUARIO":
+        # Si la tienda retoma control sobre su unidad en exhibición, cerrar sesión de invitado activa
+        await invitado_service.cerrar_sesion_activa_por_vehiculo(
+            id_vehiculo,
+            actor_id=current_user.id_usuario,
+            actor_rol="USUARIO",
+            motivo="TIENDA_RETOMO_CONTROL",
+        )
 
     if codigo_fisico == settings.DETENER_CODIGO_FISICO:
         await cancelar_demo_si_activa(id_vehiculo)
@@ -88,7 +106,8 @@ async def registrar_movimiento(
     conectado = manager.is_device_connected(id_vehiculo)
 
     try:
-        id_historial = db_services.procesar_movimiento_individual(
+        id_historial = await run_in_threadpool(
+            db_services.procesar_movimiento_individual,
             id_vehiculo,
             req.id_comando,
             conectado=conectado,
@@ -144,7 +163,13 @@ def obtener_vehiculos(
                         WHERE a.id_vehiculo = v.id_vehiculo
                           AND a.estado = 'ACTIVA'
                           AND a.fecha_expiracion > CURRENT_TIMESTAMP
-                   ) AS soporte_activo
+                   ) AS soporte_activo,
+                   EXISTS(
+                       SELECT 1 FROM sesiones_invitado s
+                        WHERE s.vehiculo_activo_lock = v.id_vehiculo
+                          AND s.estado = 'ACTIVA'
+                          AND s.fecha_expiracion > CURRENT_TIMESTAMP
+                   ) AS sesion_invitado_activa
               FROM vehiculos v
          LEFT JOIN modelos m ON m.id_modelo = v.id_modelo
              WHERE v.id_propietario = %s AND v.activo = 1
@@ -154,6 +179,7 @@ def obtener_vehiculos(
         )
         for r in rows:
             r["soporte_activo"] = bool(r["soporte_activo"])
+            r["sesion_invitado_activa"] = bool(r["sesion_invitado_activa"])
             r["dispositivo_conectado"] = manager.is_device_connected(int(r["id_vehiculo"]))
         return rows
 
@@ -209,7 +235,7 @@ def obtener_vehiculo(
         return _sanitize_vehiculo_for_guest(vehiculo)
 
     vehiculo["dispositivo_conectado"] = manager.is_device_connected(id_vehiculo)
-    if vehiculo.get("estado_comercial") == "VENDIDO":
+    if authz_service.is_owned_unit(vehiculo):
         vehiculo["soporte_activo"] = (
             authz_service.has_active_support(id_vehiculo, current_user.id_usuario)
             if current_user.rol == "ADMIN"
@@ -246,7 +272,8 @@ def crear_vehiculo(
             modelo_texto = m["nombre_comercial"]
 
     conn = get_db_connection()
-    cursor = conn.cursor()
+    cursor = conn.cursor(dictionary=True)
+    comandos_clonados = 0
     try:
         conn.start_transaction()
         cursor.callproc(
@@ -257,7 +284,10 @@ def crear_vehiculo(
         for res in cursor.stored_results():
             rows = res.fetchall()
             if rows:
-                nuevo_id = int(rows[0][0])
+                first_row = rows[0]
+                nuevo_id = int(
+                    first_row["id_vehiculo"] if isinstance(first_row, dict) else first_row[0]
+                )
 
         cursor.execute(
             """
@@ -274,6 +304,38 @@ def crear_vehiculo(
                 nuevo_id,
             ),
         )
+
+        # Fabricación automática: clonar comandos base activos desde modelo_capacidades
+        if req.id_modelo is not None and nuevo_id is not None:
+            cursor.execute(
+                """
+                SELECT codigo_fisico, nombre_base, descripcion, permitido_invitado_default
+                  FROM modelo_capacidades
+                 WHERE id_modelo = %s AND activo = 1
+                 ORDER BY codigo_fisico ASC
+                """,
+                (req.id_modelo,),
+            )
+            capacidades = cursor.fetchall()
+            for cap in capacidades:
+                cf = int(cap["codigo_fisico"])
+                cursor.execute(
+                    """
+                    INSERT INTO comandos
+                        (id_vehiculo, nombre, codigo, descripcion, activo, codigo_fisico, duracion_ms, permitido_invitado)
+                    VALUES (%s, %s, %s, %s, 1, %s, NULL, %s)
+                    """,
+                    (
+                        nuevo_id,
+                        cap["nombre_base"],
+                        cf,
+                        cap["descripcion"],
+                        cf,
+                        1 if cap["permitido_invitado_default"] else 0,
+                    ),
+                )
+                comandos_clonados += 1
+
         conn.commit()
     except Exception as exc:
         conn.rollback()
@@ -294,9 +356,18 @@ def crear_vehiculo(
             "id_modelo": req.id_modelo,
             "numero_serie": req.numero_serie,
             "estado_comercial": req.estado_comercial,
+            "comandos_clonados": comandos_clonados,
         },
     )
-    return {"mensaje": "Vehículo creado correctamente.", "id_vehiculo": nuevo_id}
+    return {
+        "mensaje": (
+            f"Vehículo creado correctamente con {comandos_clonados} comandos base clonados."
+            if comandos_clonados
+            else "Vehículo creado correctamente."
+        ),
+        "id_vehiculo": nuevo_id,
+        "comandos_clonados": comandos_clonados,
+    }
 
 
 @router.post("/{id_vehiculo}/actualizar")
@@ -448,6 +519,82 @@ def asignar_propietario_vehiculo(
     }
 
 
+@router.post("/{id_vehiculo}/modo-exhibicion")
+async def cambiar_modo_exhibicion_tienda(
+    id_vehiculo: int,
+    req: ModoExhibicionRequest,
+    current_user: CurrentUser = Depends(require_roles("USUARIO")),
+):
+    """
+    Permite a la tienda (USUARIO propietario) alternar una unidad propia entre VENDIDO y EXHIBICION.
+    - Al pasar de EXHIBICION -> VENDIDO, si existe sesión de invitado activa emite DETENER (12),
+      cierra la sesión vía sp_cerrar_sesion_invitado(..., 'CANCELADA') y cierra el WebSocket del invitado.
+    - ADMIN continúa bloqueado (403) en unidades con id_propietario IS NOT NULL salvo soporte activo.
+    """
+    vehiculo = await run_in_threadpool(
+        authz_service.assert_vehicle_read_access,
+        current_user,
+        id_vehiculo,
+        accion="CAMBIAR_MODO_EXHIBICION",
+    )
+
+    estado_actual = vehiculo.get("estado_comercial")
+    if estado_actual not in ("VENDIDO", "EXHIBICION"):
+        raise HTTPException(
+            status_code=400,
+            detail="Solo unidades activas de tu propiedad (VENDIDO/EXHIBICION) pueden cambiar a modo exhibición.",
+        )
+
+    nuevo_estado = "EXHIBICION" if req.habilitar else "VENDIDO"
+    sesion_cancelada = False
+
+    if not req.habilitar:
+        sesion_cancelada = await invitado_service.cerrar_sesion_activa_por_vehiculo(
+            id_vehiculo,
+            actor_id=current_user.id_usuario,
+            actor_rol="USUARIO",
+            motivo=req.motivo or "TIENDA_DESACTIVO_EXHIBICION",
+        )
+
+    await run_in_threadpool(
+        db_services.execute_write,
+        "UPDATE vehiculos SET estado_comercial = %s WHERE id_vehiculo = %s AND id_propietario = %s",
+        (nuevo_estado, id_vehiculo, current_user.id_usuario),
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
+        id_actor=current_user.id_usuario,
+        rol_actor="USUARIO",
+        accion="CAMBIAR_MODO_EXHIBICION",
+        recurso_tipo="VEHICULO",
+        recurso_id=id_vehiculo,
+        resultado="EXITO",
+        detalle={
+            "estado_anterior": estado_actual,
+            "estado_nuevo": nuevo_estado,
+            "sesion_invitado_cancelada": sesion_cancelada,
+            "motivo": req.motivo,
+        },
+    )
+
+    msg = (
+        "Unidad habilitada en modo EXHIBICION para pruebas de invitados en mostrador."
+        if req.habilitar
+        else (
+            "Modo exhibición desactivado (VENDIDO). Sesión de invitado activa detenida y cerrada."
+            if sesion_cancelada
+            else "Modo exhibición desactivado; unidad de vuelta en estado VENDIDO."
+        )
+    )
+    return {
+        "mensaje": msg,
+        "id_vehiculo": id_vehiculo,
+        "estado_comercial": nuevo_estado,
+        "sesion_invitado_cancelada": sesion_cancelada,
+    }
+
+
 @router.get("/{id_vehiculo}/propietarios-historial")
 def obtener_historial_propietarios(
     id_vehiculo: int,
@@ -550,7 +697,7 @@ def crear_comando(
             )
         codigo_logico = req.codigo if req.codigo is not None else _next_logical_codigo(id_vehiculo)
         codigo_fisico = req.codigo_fisico
-        permitido_invitado = 0
+        permitido_invitado = 1 if req.permitido_invitado else 0
     else:
         if req.codigo is None:
             codigo_logico = _next_logical_codigo(id_vehiculo)
@@ -632,7 +779,7 @@ def actualizar_comando(
             )
         codigo_logico = req.codigo if req.codigo is not None else int(existente["codigo"])
         codigo_fisico = req.codigo_fisico if req.codigo_fisico is not None else int(existente["codigo_fisico"])
-        permitido_invitado = 0
+        permitido_invitado = 1 if req.permitido_invitado else 0
     else:
         codigo_logico = req.codigo if req.codigo is not None else int(existente["codigo"])
         codigo_fisico = req.codigo_fisico if req.codigo_fisico is not None else int(existente["codigo_fisico"])
@@ -736,8 +883,8 @@ def obtener_demos(
             or (d["tipo"] == "PRIVADA" and int(d.get("id_propietario") or 0) == current_user.id_usuario)
         ]
 
-    # ADMIN: en unidades VENDIDO, no listar demos PRIVADA salvo soporte vigente
-    if vehiculo.get("estado_comercial") == "VENDIDO":
+    # ADMIN: en unidades con propietario (VENDIDO o EXHIBICION de tienda), no listar demos PRIVADA salvo soporte vigente
+    if authz_service.is_owned_unit(vehiculo):
         tiene_soporte = authz_service.has_active_support(id_vehiculo, current_user.id_usuario)
         if not tiene_soporte:
             return [d for d in todas if d["tipo"] == "FABRICA"]

@@ -1,10 +1,11 @@
 import json
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
+from starlette.concurrency import run_in_threadpool
 
 from core.deps import get_optional_user, require_roles
 from schemas.invitados import SesionInvitadoCreate
-from services import authz_service, db_services, invitado_service
+from services import auth_service, authz_service, db_services, invitado_service
 from services.auth_service import CurrentUser
 from ws_manager import manager
 
@@ -131,7 +132,9 @@ async def cerrar_sesion_invitado_actual(
 ):
     """Emite DETENER (12), cierra la sesión exclusiva en RDS y revoca el token del invitado."""
     if not current_user.id_sesion_invitado or not current_user.id_vehiculo_invitado:
-        raise HTTPException(status_code=400, detail="No hay una sesión de invitado asociada.")
+        # Invitado autenticado solo en catálogo: revocar token limpiamente
+        await run_in_threadpool(auth_service.logout_user, current_user, None)
+        return {"mensaje": "Sesión de invitado cerrada correctamente."}
 
     await invitado_service.cerrar_sesion_invitado(
         id_sesion=current_user.id_sesion_invitado,
@@ -151,7 +154,8 @@ async def cancelar_sesion_invitado_admin(
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
     """Permite al administrador cancelar una sesión de invitado activa y detener la unidad."""
-    sesion = db_services.query_one(
+    sesion = await run_in_threadpool(
+        db_services.query_one,
         "SELECT id_sesion, id_vehiculo, estado FROM sesiones_invitado WHERE id_sesion = %s LIMIT 1",
         (id_sesion,),
     )

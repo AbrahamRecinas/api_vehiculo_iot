@@ -114,6 +114,11 @@ def assert_vehicle_read_access(
     return vehiculo
 
 
+def is_owned_unit(vehiculo: Dict[str, Any]) -> bool:
+    """Verdadero si la unidad pertenece a un comprador/tienda (VENDIDO o id_propietario asignado)."""
+    return vehiculo.get("estado_comercial") == "VENDIDO" or vehiculo.get("id_propietario") is not None
+
+
 def assert_vehicle_operational_access(
     user: CurrentUser,
     id_vehiculo: int,
@@ -123,7 +128,8 @@ def assert_vehicle_operational_access(
 ) -> Dict[str, Any]:
     """
     Valida autorización operativa (CONTROL / MONITOREO / WSS) según matriz estricta:
-    - ADMIN: DISPONIBLE/EXHIBICION activo; VENDIDO SOLO con autorización ACTIVA vigente en autorizaciones_soporte.
+    - ADMIN: unidades de la empresa (id_propietario IS NULL y DISPONIBLE/EXHIBICION);
+      unidades con propietario (VENDIDO o en EXHIBICION de tienda) SOLO con autorización ACTIVA en autorizaciones_soporte.
     - USUARIO: solo sus unidades propias activas.
     - INVITADO: solo su unidad reservada en sesión activa (si allow_guest=True).
     """
@@ -138,14 +144,14 @@ def assert_vehicle_operational_access(
                 recurso_id=id_vehiculo,
                 detail="La unidad está inactiva y no puede operarse.",
             )
-        if vehiculo.get("estado_comercial") == "VENDIDO":
+        if is_owned_unit(vehiculo):
             if not has_active_support(id_vehiculo, user.id_usuario):
                 _deny(
                     user,
                     accion=accion,
                     recurso_tipo="VEHICULO",
                     recurso_id=id_vehiculo,
-                    detail="Unidad en estado VENDIDO: requiere autorización de soporte vigente otorgada por el propietario.",
+                    detail="Unidad vendida — requiere autorización temporal de soporte del propietario.",
                 )
         return vehiculo
 
@@ -285,7 +291,7 @@ def assert_demo_read_access(user: CurrentUser, id_demo: int) -> tuple[Dict[str, 
 
     if user.rol == "ADMIN":
         if demo["tipo"] == "PRIVADA":
-            if vehiculo["estado_comercial"] != "VENDIDO" or not has_active_support(int(vehiculo["id_vehiculo"]), user.id_usuario):
+            if not is_owned_unit(vehiculo) or not has_active_support(int(vehiculo["id_vehiculo"]), user.id_usuario):
                 _deny(
                     user,
                     accion="VER_DEMO",
@@ -390,7 +396,7 @@ def assert_demo_execute_access(
             )
     elif user.rol == "ADMIN":
         if demo["tipo"] == "PRIVADA":
-            if vehiculo["estado_comercial"] != "VENDIDO" or not has_active_support(id_vehiculo, user.id_usuario):
+            if not is_owned_unit(vehiculo) or not has_active_support(id_vehiculo, user.id_usuario):
                 _deny(
                     user,
                     accion="EJECUTAR_DEMO",

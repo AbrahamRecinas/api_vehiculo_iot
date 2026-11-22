@@ -57,6 +57,12 @@ def translate_mysql_error(exc: Exception, *, sqlstate_45000_status: int = 400) -
             return HTTPException(status_code=sqlstate_45000_status, detail=raw_msg)
 
         if errno == 1451:
+            lower = raw_msg.lower()
+            if "fk_mov_comando" in lower or "demo_movimientos" in lower:
+                return HTTPException(
+                    status_code=409,
+                    detail="No se puede eliminar este comando porque está siendo utilizado en los pasos de una demo.",
+                )
             return HTTPException(
                 status_code=409,
                 detail="No es posible eliminar el recurso porque tiene registros asociados.",

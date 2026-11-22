@@ -22,3 +22,8 @@ class AsignarPropietarioRequest(BaseModel):
     id_nuevo_propietario: Optional[int] = Field(default=None, ge=1)
     nuevo_estado_comercial: Optional[EstadoComercial] = None
     motivo: Optional[str] = Field(default="Asignación administrativa", max_length=255)
+
+
+class ModoExhibicionRequest(BaseModel):
+    habilitar: bool
+    motivo: Optional[str] = Field(default=None, max_length=255)

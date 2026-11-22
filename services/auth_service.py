@@ -96,19 +96,35 @@ def authenticate_user(correo: str, password: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="La cuenta de usuario está desactivada.")
 
     if user["rol"] == "INVITADO":
+        # Permite iniciar sesión en el catálogo de exhibición sin acceso a unidades hasta reservar sesión exclusiva
+        access_token, _, _ = create_access_token(
+            id_usuario=int(user["id_usuario"]),
+            rol="INVITADO",
+            token_version=int(user["token_version"]),
+            expires_seconds=1800,
+        )
         registrar_auditoria(
-            id_actor=user["id_usuario"],
+            id_actor=int(user["id_usuario"]),
             rol_actor="INVITADO",
             accion="LOGIN",
             recurso_tipo="AUTH",
-            recurso_id=user["id_usuario"],
-            resultado="DENEGADO",
-            detalle={"motivo": "invitado_debe_usar_sesion_exhibicion"},
+            recurso_id=int(user["id_usuario"]),
+            resultado="EXITO",
+            detalle={"correo": user["correo"], "alcance": "catalogo_exhibicion"},
         )
-        raise HTTPException(
-            status_code=403,
-            detail="El acceso de invitado no usa credenciales permanentes; solicita una prueba desde el catálogo de exhibición.",
-        )
+        return {
+            "access_token": access_token,
+            "refresh_token": None,
+            "token_type": "bearer",
+            "expires_in": 1800,
+            "usuario": {
+                "id_usuario": int(user["id_usuario"]),
+                "nombre": user["nombre"],
+                "correo": user["correo"],
+                "rol": "INVITADO",
+                "activo": bool(user["activo"]),
+            },
+        }
 
     access_token, _, _ = create_access_token(
         id_usuario=int(user["id_usuario"]),
@@ -190,9 +206,9 @@ def validate_token_and_load_user(token: str, *, expected_type: str = "ACCESS") -
     id_vehiculo_inv = payload.get("id_vehiculo")
     identificador_inv = payload.get("identificador_invitado")
 
-    if rol_real == "INVITADO":
-        if not id_sesion or not id_vehiculo_inv:
-            raise HTTPException(status_code=401, detail="Token de invitado sin sesión de prueba asociada.")
+    if rol_real == "INVITADO" and id_sesion is not None:
+        if not id_vehiculo_inv:
+            raise HTTPException(status_code=401, detail="Token de invitado sin unidad asociada.")
         sesion = db_services.query_one(
             """
             SELECT id_sesion, id_vehiculo, estado, fecha_expiracion,

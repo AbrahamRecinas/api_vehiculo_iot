@@ -4,6 +4,7 @@ import json
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 
 from core.deps import get_current_user
 from core.security import verify_device_ws_token
@@ -29,7 +30,7 @@ async def cancelar_demo_si_activa(id_vehiculo: int) -> bool:
 
 
 # ==============================================================================
-# WEBSOCKET NAVEGADORES (JWT + RBAC + BOLA + Soporte + Invitado)
+# WEBSOCKET NAVEGADORES (JWT + RBAC + BOLA + Soporte + Invitado — sin bloqueo)
 # ==============================================================================
 @router.websocket("/ws/vehiculo/{id_vehiculo}")
 async def websocket_endpoint(
@@ -49,14 +50,19 @@ async def websocket_endpoint(
         return
 
     try:
-        current_user = auth_service.validate_token_and_load_user(raw_token, expected_type="ACCESS")
+        current_user = await run_in_threadpool(
+            auth_service.validate_token_and_load_user,
+            raw_token,
+            expected_type="ACCESS",
+        )
     except HTTPException as exc:
         await websocket.accept()
         await websocket.close(code=4401, reason=str(exc.detail)[:120])
         return
 
     try:
-        authz_service.assert_vehicle_operational_access(
+        await run_in_threadpool(
+            authz_service.assert_vehicle_operational_access,
             current_user,
             id_vehiculo,
             accion="CONECTAR_WSS",
@@ -78,7 +84,11 @@ async def websocket_endpoint(
     )
 
     try:
-        estado_actual = db_services.ejecutar_sp_lectura("sp_obtener_estado", (id_vehiculo,))
+        estado_actual = await run_in_threadpool(
+            db_services.ejecutar_sp_lectura,
+            "sp_obtener_estado",
+            (id_vehiculo,),
+        )
         estado_item = estado_actual[0] if estado_actual else None
         if estado_item is not None:
             estado_item["conectado"] = manager.is_device_connected(id_vehiculo)
@@ -98,7 +108,6 @@ async def websocket_endpoint(
         pass
     finally:
         manager.disconnect_browser(websocket, id_vehiculo)
-        # Regla crítica INVITADO: si pierde la conexión WSS, emitir DETENER y cerrar sesión exclusiva
         if (
             client.rol == "INVITADO"
             and client.id_sesion_invitado is not None
@@ -128,20 +137,23 @@ async def websocket_dispositivo_endpoint(
 ):
     candidate = token or websocket.headers.get("x-device-token")
     if not verify_device_ws_token(candidate):
+        await websocket.accept()
         await websocket.close(code=4401, reason="Token de dispositivo inválido")
         return
 
-    vehiculo = db_services.query_one(
+    vehiculo = await run_in_threadpool(
+        db_services.query_one,
         "SELECT id_vehiculo, activo FROM vehiculos WHERE id_vehiculo = %s LIMIT 1",
         (id_vehiculo,),
     )
     if not vehiculo or not bool(vehiculo["activo"]):
+        await websocket.accept()
         await websocket.close(code=4404, reason="Unidad no encontrada o inactiva")
         return
 
     await manager.connect_device(websocket, id_vehiculo)
     try:
-        db_services.actualizar_conectado_dispositivo(id_vehiculo, True)
+        await run_in_threadpool(db_services.actualizar_conectado_dispositivo, id_vehiculo, True)
     except Exception:
         pass
 
@@ -159,7 +171,6 @@ async def websocket_dispositivo_endpoint(
 
     try:
         while True:
-            # Permite telemetría/pings opcionales del ESP8266 sin bloquear
             await websocket.receive_text()
     except WebSocketDisconnect:
         pass
@@ -167,7 +178,7 @@ async def websocket_dispositivo_endpoint(
         sigue_conectado = manager.disconnect_device(websocket, id_vehiculo)
         if not sigue_conectado:
             try:
-                db_services.actualizar_conectado_dispositivo(id_vehiculo, False)
+                await run_in_threadpool(db_services.actualizar_conectado_dispositivo, id_vehiculo, False)
             except Exception:
                 pass
             await manager.broadcast_to_vehiculo(
@@ -184,7 +195,7 @@ async def websocket_dispositivo_endpoint(
 
 
 # ==============================================================================
-# EJECUCIÓN Y CANCELACIÓN DE DEMOS
+# EJECUCIÓN Y CANCELACIÓN DE DEMOS (sin bloquear el event loop)
 # ==============================================================================
 @router.post("/api/vehiculos/{id_vehiculo}/demo", status_code=202)
 async def iniciar_demo(
@@ -193,16 +204,30 @@ async def iniciar_demo(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Inicia la secuencia DEMO validando RBAC/propiedad/soporte y exclusividad por vehículo."""
-    _, demo = authz_service.assert_demo_execute_access(current_user, id_vehiculo, req.id_demo)
+    _, demo = await run_in_threadpool(
+        authz_service.assert_demo_execute_access,
+        current_user,
+        id_vehiculo,
+        req.id_demo,
+    )
 
     if id_vehiculo in demos_activas and not demos_activas[id_vehiculo].done():
         raise HTTPException(status_code=409, detail="Ya hay una DEMO en ejecución para este vehículo.")
 
-    movimientos = db_services.obtener_movimientos_demo(req.id_demo)
+    movimientos = await run_in_threadpool(db_services.obtener_movimientos_demo, req.id_demo)
     if not movimientos:
         raise HTTPException(status_code=404, detail="La DEMO no tiene movimientos configurados.")
 
-    registrar_auditoria(
+    if current_user.rol == "USUARIO":
+        await invitado_service.cerrar_sesion_activa_por_vehiculo(
+            id_vehiculo,
+            actor_id=current_user.id_usuario,
+            actor_rol="USUARIO",
+            motivo="TIENDA_INICIO_DEMO",
+        )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="INICIAR_DEMO",
@@ -223,7 +248,8 @@ async def cancelar_demo(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Cancela una DEMO en ejecución, emite DETENER (12) al hardware y avisa por WSS."""
-    authz_service.assert_vehicle_operational_access(
+    await run_in_threadpool(
+        authz_service.assert_vehicle_operational_access,
         current_user,
         id_vehiculo,
         accion="CANCELAR_DEMO",
@@ -250,7 +276,8 @@ async def cancelar_demo(
         },
     )
 
-    registrar_auditoria(
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="CANCELAR_DEMO",
@@ -281,13 +308,13 @@ async def ejecutar_secuencia_demo(id_vehiculo: int, id_demo: int, movimientos: l
             duracion_ms = int(mov["duracion_ms"])
             pausa_ms = int(mov["pausa_ms"])
 
-            db_services.actualizar_estado_simple(
+            await run_in_threadpool(
+                db_services.actualizar_estado_simple,
                 id_vehiculo,
                 id_cmd,
                 conectado=manager.is_device_connected(id_vehiculo),
             )
 
-            # Contrato WSS congelado: incluye codigo (físico real), duracion_ms y metadatos lógicos
             await manager.broadcast_to_vehiculo(
                 id_vehiculo,
                 {
@@ -309,7 +336,6 @@ async def ejecutar_secuencia_demo(id_vehiculo: int, id_demo: int, movimientos: l
             tiempo_espera = (duracion_ms + pausa_ms) / 1000.0
             await asyncio.sleep(tiempo_espera)
 
-        # Al concluir secuencia, asegurar hardware en DETENER (12)
         await invitado_service.emitir_detener_hardware(
             id_vehiculo,
             motivo="FIN_DEMO",
