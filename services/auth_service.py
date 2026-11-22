@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 import jwt
 
 from core.config import settings
@@ -12,6 +12,7 @@ from core.security import (
     decode_token,
     verify_password,
 )
+from database import get_db_connection
 from services import db_services
 from services.auditoria_service import registrar_auditoria
 
@@ -59,7 +60,59 @@ def revoke_token(
     )
 
 
-def authenticate_user(correo: str, password: str) -> dict[str, Any]:
+def revoke_tokens_batch(entries: list[tuple[str, int, str, str, int]]) -> None:
+    """Revoca uno o varios tokens (ACCESS + REFRESH) en una sola sentencia atómica y un solo round-trip a RDS."""
+    if not entries:
+        return
+    placeholders = ", ".join(["(%s, %s, %s, %s, %s)"] * len(entries))
+    params: list[Any] = []
+    for (jti, id_usuario, tipo_token, motivo, exp_timestamp) in entries:
+        params.extend(
+            [
+                jti,
+                id_usuario,
+                "REFRESH" if tipo_token == "REFRESH" else "ACCESS",
+                motivo[:100],
+                datetime.fromtimestamp(int(exp_timestamp), tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+            ]
+        )
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            f"INSERT IGNORE INTO tokens_revocados (jti, id_usuario, tipo_token, motivo, fecha_expiracion) "
+            f"VALUES {placeholders}",
+            tuple(params),
+        )
+        if not conn.autocommit:
+            conn.commit()
+    except Exception:
+        if not conn.autocommit:
+            conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def _schedule_audit(
+    background_tasks: Optional[BackgroundTasks],
+    **kwargs: Any,
+) -> None:
+    if background_tasks is not None:
+        background_tasks.add_task(registrar_auditoria, **kwargs)
+    else:
+        registrar_auditoria(**kwargs)
+
+
+def authenticate_user(
+    correo: str,
+    password: str,
+    *,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> dict[str, Any]:
     correo_norm = correo.strip().lower()
     user = db_services.query_one(
         """
@@ -103,7 +156,8 @@ def authenticate_user(correo: str, password: str) -> dict[str, Any]:
             token_version=int(user["token_version"]),
             expires_seconds=1800,
         )
-        registrar_auditoria(
+        _schedule_audit(
+            background_tasks,
             id_actor=int(user["id_usuario"]),
             rol_actor="INVITADO",
             accion="LOGIN",
@@ -137,7 +191,8 @@ def authenticate_user(correo: str, password: str) -> dict[str, Any]:
         token_version=int(user["token_version"]),
     )
 
-    registrar_auditoria(
+    _schedule_audit(
+        background_tasks,
         id_actor=int(user["id_usuario"]),
         rol_actor=user["rol"],
         accion="LOGIN",
@@ -174,25 +229,32 @@ def validate_token_and_load_user(token: str, *, expected_type: str = "ACCESS") -
         raise HTTPException(status_code=401, detail="Tipo de token no válido para esta operación.")
 
     jti = str(payload["jti"])
-    if is_token_revoked(jti):
-        raise HTTPException(status_code=401, detail="Token revocado.")
-
     try:
         user_id = int(payload["sub"])
         token_tv = int(payload["tv"])
     except (TypeError, ValueError):
         raise HTTPException(status_code=401, detail="Token con identidad inválida.")
 
+    # Una sola consulta a RDS valida revocación (tokens_revocados) + estado/rol/token_version del usuario
     user = db_services.query_one(
         """
-        SELECT id_usuario, nombre, correo, rol, activo, token_version
-          FROM usuarios
-         WHERE id_usuario = %s
+        SELECT u.id_usuario, u.nombre, u.correo, u.rol, u.activo, u.token_version,
+               EXISTS(
+                   SELECT 1 FROM tokens_revocados tr WHERE tr.jti = %s
+               ) AS token_revocado
+          FROM usuarios u
+         WHERE u.id_usuario = %s
          LIMIT 1
         """,
-        (user_id,),
+        (jti, user_id),
     )
-    if not user or not bool(user["activo"]):
+    if not user:
+        raise HTTPException(status_code=401, detail="Usuario no encontrado o inactivo.")
+
+    if bool(user["token_revocado"]):
+        raise HTTPException(status_code=401, detail="Token revocado.")
+
+    if not bool(user["activo"]):
         raise HTTPException(status_code=401, detail="Usuario no encontrado o inactivo.")
 
     if int(user["token_version"]) != token_tv:
@@ -255,14 +317,21 @@ def refresh_access_token(refresh_token: str) -> dict[str, Any]:
     }
 
 
-def logout_user(current_user: CurrentUser, refresh_token: Optional[str] = None) -> None:
-    revoke_token(
-        jti=current_user.jti,
-        id_usuario=current_user.id_usuario,
-        tipo_token="ACCESS",
-        motivo="LOGOUT_USUARIO",
-        exp_timestamp=current_user.exp,
-    )
+def logout_user(
+    current_user: CurrentUser,
+    refresh_token: Optional[str] = None,
+    *,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> None:
+    tokens_a_revocar: list[tuple[str, int, str, str, int]] = [
+        (
+            current_user.jti,
+            current_user.id_usuario,
+            "ACCESS",
+            "LOGOUT_USUARIO",
+            current_user.exp,
+        )
+    ]
 
     if refresh_token:
         try:
@@ -271,17 +340,23 @@ def logout_user(current_user: CurrentUser, refresh_token: Optional[str] = None) 
                 ref_payload.get("type") == "REFRESH"
                 and int(ref_payload.get("sub", -1)) == current_user.id_usuario
             ):
-                revoke_token(
-                    jti=str(ref_payload["jti"]),
-                    id_usuario=current_user.id_usuario,
-                    tipo_token="REFRESH",
-                    motivo="LOGOUT_USUARIO",
-                    exp_timestamp=int(ref_payload["exp"]),
+                tokens_a_revocar.append(
+                    (
+                        str(ref_payload["jti"]),
+                        current_user.id_usuario,
+                        "REFRESH",
+                        "LOGOUT_USUARIO",
+                        int(ref_payload["exp"]),
+                    )
                 )
         except Exception:
             pass
 
-    registrar_auditoria(
+    # Revoca ACCESS + REFRESH en una sola conexión y un solo commit
+    revoke_tokens_batch(tokens_a_revocar)
+
+    _schedule_audit(
+        background_tasks,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="LOGOUT",

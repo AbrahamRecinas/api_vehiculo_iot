@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, BackgroundTasks, Body, Depends
 
 from core.deps import get_current_user
 from schemas.auth import LoginRequest, LogoutRequest, RefreshRequest, TokenResponse
@@ -10,9 +10,9 @@ router = APIRouter(prefix="/api/auth", tags=["Autenticación"])
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(req: LoginRequest):
-    """Autentica a un usuario (ADMIN o USUARIO) mediante bcrypt y emite JWT con jti y token_version."""
-    return auth_service.authenticate_user(req.correo, req.password)
+def login(req: LoginRequest, background_tasks: BackgroundTasks):
+    """Autentica a un usuario (ADMIN, USUARIO o INVITADO) mediante bcrypt y emite JWT."""
+    return auth_service.authenticate_user(req.correo, req.password, background_tasks=background_tasks)
 
 
 @router.post("/refresh")
@@ -23,11 +23,16 @@ def refresh(req: RefreshRequest):
 
 @router.post("/logout")
 def logout(
+    background_tasks: BackgroundTasks,
     req: Optional[LogoutRequest] = Body(default=None),
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    """Revoca el token actual (y refresh_token opcional) registrándolo en `tokens_revocados`."""
-    auth_service.logout_user(current_user, req.refresh_token if req else None)
+    """Revoca ACCESS y REFRESH en una sola transacción y audita en segundo plano."""
+    auth_service.logout_user(
+        current_user,
+        req.refresh_token if req else None,
+        background_tasks=background_tasks,
+    )
     return {"mensaje": "Sesión cerrada y token revocado correctamente."}
 
 

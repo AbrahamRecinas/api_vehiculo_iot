@@ -370,12 +370,10 @@ def crear_vehiculo(
     }
 
 
-@router.post("/{id_vehiculo}/actualizar")
-def actualizar_vehiculo(
+def _actualizar_vehiculo_db_sync(
     id_vehiculo: int,
     req: VehiculoUpdate,
-    current_user: CurrentUser = Depends(require_roles("ADMIN")),
-):
+) -> dict:
     authz_service.get_vehiculo_or_404(id_vehiculo)
 
     modelo_texto = req.modelo
@@ -430,7 +428,28 @@ def actualizar_vehiculo(
         cursor.close()
         conn.close()
 
-    registrar_auditoria(
+    return authz_service.get_vehiculo_or_404(id_vehiculo)
+
+
+@router.post("/{id_vehiculo}/actualizar")
+async def actualizar_vehiculo(
+    id_vehiculo: int,
+    req: VehiculoUpdate,
+    current_user: CurrentUser = Depends(require_roles("ADMIN")),
+):
+    sesion_cancelada = False
+    if req.estado_comercial != "EXHIBICION" or not req.activo:
+        sesion_cancelada = await invitado_service.cerrar_sesion_activa_por_vehiculo(
+            id_vehiculo,
+            actor_id=current_user.id_usuario,
+            actor_rol="ADMIN",
+            motivo=f"ADMIN_CAMBIO_ESTADO_{req.estado_comercial}",
+        )
+
+    actualizado = await run_in_threadpool(_actualizar_vehiculo_db_sync, id_vehiculo, req)
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ACTUALIZAR_VEHICULO",
@@ -440,11 +459,16 @@ def actualizar_vehiculo(
         detalle={
             "nombre": req.nombre,
             "id_modelo": req.id_modelo,
-            "estado_comercial": req.estado_comercial,
-            "activo": req.activo,
+            "estado_comercial": actualizado["estado_comercial"],
+            "activo": bool(actualizado["activo"]),
+            "sesion_invitado_cancelada": sesion_cancelada,
         },
     )
-    return {"mensaje": "Vehículo actualizado correctamente."}
+    return {
+        "mensaje": "Vehículo actualizado correctamente.",
+        "sesion_invitado_cancelada": sesion_cancelada,
+        "vehiculo": actualizado,
+    }
 
 
 @router.post("/{id_vehiculo}/eliminar")
@@ -473,13 +497,11 @@ def eliminar_vehiculo(
     return {"mensaje": mensaje, "modo_baja": modo_baja}
 
 
-@router.post("/{id_vehiculo}/asignar-propietario")
-def asignar_propietario_vehiculo(
+def _asignar_propietario_db_sync(
     id_vehiculo: int,
     req: AsignarPropietarioRequest,
-    current_user: CurrentUser = Depends(require_roles("ADMIN")),
-):
-    """Asigna o reasigna el propietario de una unidad mediante `sp_asignar_propietario_vehiculo`."""
+    id_admin: int,
+) -> dict:
     authz_service.get_vehiculo_or_404(id_vehiculo)
 
     if req.id_nuevo_propietario is not None:
@@ -495,27 +517,54 @@ def asignar_propietario_vehiculo(
                 detail="Solo se pueden asignar unidades a cuentas con rol USUARIO (comprador).",
             )
 
+    estado_objetivo = req.nuevo_estado_comercial
+    if req.id_nuevo_propietario is not None and not estado_objetivo:
+        estado_objetivo = "VENDIDO"
+
     try:
-        # El SP ya ejecuta transacción, historial de propietarios, revocación de soporte y auditoría
         db_services.ejecutar_sp_escritura(
             "sp_asignar_propietario_vehiculo",
             (
                 id_vehiculo,
                 req.id_nuevo_propietario,
-                req.nuevo_estado_comercial,
-                current_user.id_usuario,
+                estado_objetivo,
+                id_admin,
                 req.motivo,
             ),
         )
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    actualizado = authz_service.get_vehiculo_or_404(id_vehiculo)
+    return authz_service.get_vehiculo_or_404(id_vehiculo)
+
+
+@router.post("/{id_vehiculo}/asignar-propietario")
+async def asignar_propietario_vehiculo(
+    id_vehiculo: int,
+    req: AsignarPropietarioRequest,
+    current_user: CurrentUser = Depends(require_roles("ADMIN")),
+):
+    """Asigna o reasigna el propietario de una unidad mediante `sp_asignar_propietario_vehiculo`."""
+    actualizado = await run_in_threadpool(
+        _asignar_propietario_db_sync, id_vehiculo, req, current_user.id_usuario
+    )
+
+    sesion_cancelada = False
+    if actualizado.get("estado_comercial") != "EXHIBICION":
+        sesion_cancelada = await invitado_service.cerrar_sesion_activa_por_vehiculo(
+            id_vehiculo,
+            actor_id=current_user.id_usuario,
+            actor_rol="ADMIN",
+            motivo="ADMIN_ASIGNO_PROPIETARIO",
+        )
+
     return {
         "mensaje": "Asignación de propietario realizada correctamente.",
         "id_vehiculo": id_vehiculo,
         "id_propietario": actualizado["id_propietario"],
         "estado_comercial": actualizado["estado_comercial"],
+        "sesion_invitado_cancelada": sesion_cancelada,
+        "vehiculo": actualizado,
     }
 
 
@@ -527,8 +576,9 @@ async def cambiar_modo_exhibicion_tienda(
 ):
     """
     Permite a la tienda (USUARIO propietario) alternar una unidad propia entre VENDIDO y EXHIBICION.
-    - Al pasar de EXHIBICION -> VENDIDO, si existe sesión de invitado activa emite DETENER (12),
-      cierra la sesión vía sp_cerrar_sesion_invitado(..., 'CANCELADA') y cierra el WebSocket del invitado.
+    - También normaliza unidades propias activas que hayan quedado en DISPONIBLE tras asignación.
+    - Al pasar a VENDIDO, si existe sesión de invitado activa emite DETENER (12),
+      cierra la sesión vía sp_cerrar_sesion_invitado(..., 'CANCELADA') y cierra su WSS.
     - ADMIN continúa bloqueado (403) en unidades con id_propietario IS NOT NULL salvo soporte activo.
     """
     vehiculo = await run_in_threadpool(
@@ -539,10 +589,16 @@ async def cambiar_modo_exhibicion_tienda(
     )
 
     estado_actual = vehiculo.get("estado_comercial")
-    if estado_actual not in ("VENDIDO", "EXHIBICION"):
+    if not bool(vehiculo.get("activo")) or estado_actual == "INACTIVO":
         raise HTTPException(
             status_code=400,
-            detail="Solo unidades activas de tu propiedad (VENDIDO/EXHIBICION) pueden cambiar a modo exhibición.",
+            detail="No se puede cambiar el estado comercial de una unidad inactiva.",
+        )
+
+    if estado_actual not in ("VENDIDO", "EXHIBICION", "DISPONIBLE"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Estado comercial no válido para cambio de exhibición: {estado_actual}.",
         )
 
     nuevo_estado = "EXHIBICION" if req.habilitar else "VENDIDO"
@@ -556,11 +612,18 @@ async def cambiar_modo_exhibicion_tienda(
             motivo=req.motivo or "TIENDA_DESACTIVO_EXHIBICION",
         )
 
-    await run_in_threadpool(
+    _, affected = await run_in_threadpool(
         db_services.execute_write,
         "UPDATE vehiculos SET estado_comercial = %s WHERE id_vehiculo = %s AND id_propietario = %s",
         (nuevo_estado, id_vehiculo, current_user.id_usuario),
     )
+
+    actualizado = await run_in_threadpool(authz_service.get_vehiculo_or_404, id_vehiculo)
+    if actualizado.get("estado_comercial") != nuevo_estado:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo confirmar la actualización de estado_comercial en la base de datos.",
+        )
 
     await run_in_threadpool(
         registrar_auditoria,
@@ -573,6 +636,7 @@ async def cambiar_modo_exhibicion_tienda(
         detalle={
             "estado_anterior": estado_actual,
             "estado_nuevo": nuevo_estado,
+            "filas_actualizadas": affected,
             "sesion_invitado_cancelada": sesion_cancelada,
             "motivo": req.motivo,
         },
@@ -584,14 +648,15 @@ async def cambiar_modo_exhibicion_tienda(
         else (
             "Modo exhibición desactivado (VENDIDO). Sesión de invitado activa detenida y cerrada."
             if sesion_cancelada
-            else "Modo exhibición desactivado; unidad de vuelta en estado VENDIDO."
+            else "Modo exhibición desactivado; unidad actualizada a estado VENDIDO."
         )
     )
     return {
         "mensaje": msg,
         "id_vehiculo": id_vehiculo,
-        "estado_comercial": nuevo_estado,
+        "estado_comercial": actualizado["estado_comercial"],
         "sesion_invitado_cancelada": sesion_cancelada,
+        "vehiculo": actualizado,
     }
 
 

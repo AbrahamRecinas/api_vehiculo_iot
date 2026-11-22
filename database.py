@@ -18,7 +18,8 @@ def _get_or_create_pool() -> pooling.MySQLConnectionPool:
                 _connection_pool = pooling.MySQLConnectionPool(
                     pool_name="iot_rds_pool",
                     pool_size=12,
-                    pool_reset_session=True,
+                    pool_reset_session=False,
+                    autocommit=True,
                     host=settings.DB_HOST,
                     port=settings.DB_PORT,
                     user=settings.DB_USER,
@@ -45,6 +46,7 @@ def get_db_connection():
             user=settings.DB_USER,
             password=settings.DB_PASSWORD,
             database=settings.DB_NAME,
+            autocommit=True,
             connection_timeout=10,
         )
 
