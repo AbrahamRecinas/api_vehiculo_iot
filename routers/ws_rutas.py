@@ -169,9 +169,39 @@ async def websocket_dispositivo_endpoint(
         include_browsers=True,
     )
 
+    await websocket.send_text(
+        json.dumps(
+            {
+                "evento": "CONECTADO_DISPOSITIVO",
+                "id_vehiculo": id_vehiculo,
+                "timestamp": datetime.now().isoformat(),
+            },
+            ensure_ascii=False,
+        )
+    )
+
     try:
         while True:
-            await websocket.receive_text()
+            raw_msg = await websocket.receive_text()
+            txt = raw_msg.strip()
+            is_ping = txt.upper() == "PING"
+            if not is_ping and txt.startswith("{"):
+                try:
+                    parsed = json.loads(txt)
+                    is_ping = str(parsed.get("evento", "")).upper() == "PING"
+                except Exception:
+                    is_ping = False
+            if is_ping:
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "evento": "PONG",
+                            "id_vehiculo": id_vehiculo,
+                            "timestamp": datetime.now().isoformat(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
     except WebSocketDisconnect:
         pass
     finally:
