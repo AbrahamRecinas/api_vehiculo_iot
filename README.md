@@ -88,13 +88,67 @@ api_vehiculo_iot/
 | Módulo | Endpoints |
 | --- | --- |
 | **Salud** | `GET /api/health` (público: estado independiente `api` + `rds` + latencia) |
-| **Autenticación** | `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/me` |
-| **Catálogo Público e Invitados** | `GET /api/public/modelos`, `GET /api/public/exhibicion`, `POST /api/invitados/sesiones`, `GET /api/invitados/sesiones/actual`, `POST /api/invitados/sesiones/cerrar`, `POST /api/invitados/sesiones/{id}/cancelar` |
+| **Autenticación y Registro** | `GET /api/auth/providers`, `POST /api/auth/login` (10 req/min), `POST /api/auth/register` (5 req/min, fuerza `USUARIO`), `POST /api/auth/google` (5 req/min, verificación servidor `google-auth`), `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/me` |
+| **Catálogo Público e Invitados** | `GET /api/public/modelos`, `GET /api/public/exhibicion`, `POST /api/invitados/sesiones` (10 req/min), `GET /api/invitados/sesiones/actual`, `POST /api/invitados/sesiones/cerrar`, `POST /api/invitados/sesiones/{id}/cancelar` |
 | **Modelos y Capacidades** | `GET/POST /api/modelos/`, `POST /api/modelos/{id}/actualizar`, `POST /api/modelos/{id}/eliminar`, `GET/POST /api/modelos/{id}/capacidades`, `POST /api/modelos/capacidades/{id}/actualizar`, `POST /api/modelos/capacidades/{id}/eliminar` |
-| **Unidades y Control/Monitoreo** | `GET/POST /api/vehiculos/`, `GET /api/vehiculos/{id}`, `POST /api/vehiculos/{id}/actualizar`, `POST /api/vehiculos/{id}/eliminar`, `POST /api/vehiculos/{id}/asignar-propietario`, `POST /api/vehiculos/{id}/modo-exhibicion`, `GET /api/vehiculos/{id}/propietarios-historial`, `GET /api/vehiculos/{id}/estado`, `GET /api/vehiculos/{id}/historial` (máx. 10), `POST /api/vehiculos/{id}/movimiento` |
+| **Unidades y Control/Monitoreo** | `GET/POST /api/vehiculos/`, `GET /api/vehiculos/{id}`, `POST /api/vehiculos/{id}/actualizar`, `POST /api/vehiculos/{id}/eliminar`, `POST /api/vehiculos/{id}/asignar-propietario`, `POST /api/vehiculos/{id}/modo-exhibicion`, `GET /api/vehiculos/{id}/propietarios-historial`, `GET /api/vehiculos/{id}/estado`, `GET /api/vehiculos/{id}/historial` (máx. 10), `POST /api/vehiculos/{id}/movimiento` (60 req/min; `DETENER 12` exento) |
 | **Comandos y Demos** | `GET/POST /api/vehiculos/{id}/comandos`, `POST /api/vehiculos/comandos/{id}/actualizar`, `POST /api/vehiculos/comandos/{id}/eliminar`, `GET/POST /api/vehiculos/{id}/demos`, `POST /api/vehiculos/demos/{id}/actualizar`, `POST /api/vehiculos/demos/{id}/eliminar`, `GET/POST /api/vehiculos/demos/{id}/movimientos`, `POST /api/vehiculos/demos/{id}/movimientos/reordenar`, `POST /api/vehiculos/{id}/demo`, `POST /api/vehiculos/{id}/demo/cancelar` |
 | **Soporte Temporal** | `GET /api/vehiculos/{id}/soporte`, `POST /api/vehiculos/{id}/soporte/otorgar`, `POST /api/soporte/{id}/revocar` |
 | **Usuarios y Auditoría** | `GET/POST /api/usuarios/`, `POST /api/usuarios/{id}/actualizar`, `POST /api/usuarios/{id}/desactivar`, `GET /api/admin/dashboard`, `GET /api/auditoria` |
+
+### Controles de Tasa (Rate Limiting · `core/rate_limit.py`)
+
+Ventana deslizante thread-safe en memoria por IP real (`X-Forwarded-For` tras Nginx) que devuelve `429 Too Many Requests` con cabecera `Retry-After`:
+
+| Endpoint protegido | Límite | Excepción de seguridad |
+| --- | --- | --- |
+| `POST /api/auth/login` | `10 req/min` por IP | — |
+| `POST /api/auth/register` y `POST /api/auth/google` | `5 req/min` por IP | — |
+| `POST /api/invitados/sesiones` | `10 req/min` por IP | — |
+| `POST /api/vehiculos/{id}/movimiento` | `60 req/min` por IP + usuario | **`DETENER` (`codigo_fisico = 12`) nunca se bloquea** |
+
+---
+
+## Matriz Comparativa de las 21 APIs Originales (4.1/4.2) vs. Fase 4.3
+
+| # | Método | Ruta | Clasificación | Evolución en Fase 4.3 |
+| :---: | :---: | --- | :---: | --- |
+| 1 | `GET` | `/api/vehiculos/` | `SE MODIFICA` | Exige JWT (`ADMIN`/`USUARIO`); filtra por propietario en `USUARIO` e incluye `soporte_activo`, `sesion_invitado_activa` y `dispositivo_conectado` |
+| 2 | `GET` | `/api/vehiculos/{id_vehiculo}` | `SE MODIFICA` | Exige JWT + BOLA; sanitiza campos para `INVITADO` y añade estado real del ESP8266 |
+| 3 | `POST` | `/api/vehiculos/` | `SE MODIFICA` | Solo `ADMIN`; persiste `id_modelo`/`numero_serie`/`estado_comercial` y clona automáticamente comandos base desde `modelo_capacidades` |
+| 4 | `POST` | `/api/vehiculos/{id_vehiculo}/actualizar` | `SE MODIFICA` | Solo `ADMIN`; persiste `estado_comercial` y cancela sesión de invitado activa (`DETENER 12` + `CANCELADA`) si sale de `EXHIBICION` |
+| 5 | `POST` | `/api/vehiculos/{id_vehiculo}/eliminar` | `SE MODIFICA` | Solo `ADMIN`; aplica baja lógica obligatoria vía `sp_eliminar_vehiculo` conservando historial |
+| 6 | `GET` | `/api/vehiculos/{id_vehiculo}/estado` | `SE MODIFICA` | Valida RBAC/BOLA/soporte/invitado y refleja `conectado` real desde `/ws/dispositivo/{id}` |
+| 7 | `GET` | `/api/vehiculos/{id_vehiculo}/historial` | `SE REUTILIZA` | Conserva tope estricto de 10 individuales sin pasos de demo; añade JWT + BOLA (`403` a invitados y `ADMIN` sin soporte) |
+| 8 | `POST` | `/api/vehiculos/{id_vehiculo}/movimiento` | `SE MODIFICA` | Valida JWT/BOLA/invitado + rate limit (`DETENER 12` exento), emite payload congelado con `codigo_fisico` y `duracion_ms`, y cierra invitado si tienda retoma control |
+| 9 | `GET` | `/api/vehiculos/{id_vehiculo}/comandos` | `SE MODIFICA` | Filtra por `permitido_invitado = 1` + `DETENER 12` para `INVITADO`; expone `codigo_fisico` y `duracion_ms` |
+| 10 | `POST` | `/api/vehiculos/{id_vehiculo}/comandos` | `SE MODIFICA` | Usa `sp_crear_comando_v2`; `USUARIO` solo crea temporizados (`1..10000 ms`) sobre capacidades permitidas |
+| 11 | `POST` | `/api/vehiculos/comandos/{id_comando}/actualizar` | `SE MODIFICA` | Usa `sp_actualizar_comando_v2`; protege comandos base (`403` para `USUARIO`) |
+| 12 | `POST` | `/api/vehiculos/comandos/{id_comando}/eliminar` | `SE MODIFICA` | Protege comandos base (`403` para `USUARIO`) y mapea FK en uso (`1451`) a `409 Conflict` |
+| 13 | `GET` | `/api/vehiculos/{id_vehiculo}/demos` | `SE MODIFICA` | Diferencia `FABRICA` vs. `PRIVADA`; oculta `PRIVADA` a `ADMIN` sin soporte y bloquea `INVITADO` (`403`) |
+| 14 | `POST` | `/api/vehiculos/{id_vehiculo}/demos` | `SE MODIFICA` | `ADMIN` solo crea `FABRICA` (`403` en `PRIVADA`); `USUARIO` solo crea `PRIVADA` en sus unidades |
+| 15 | `POST` | `/api/vehiculos/demos/{id_demo}/actualizar` | `SE MODIFICA` | `ADMIN` nunca edita `PRIVADA` (`403`); `USUARIO` solo edita sus `PRIVADA` |
+| 16 | `POST` | `/api/vehiculos/demos/{id_demo}/eliminar` | `SE MODIFICA` | `ADMIN` nunca elimina `PRIVADA` (`403`); `USUARIO` solo elimina sus `PRIVADA` |
+| 17 | `GET` | `/api/vehiculos/demos/{id_demo}/movimientos` | `SE REUTILIZA` | Conserva ordenación ascendente por `orden` con validación JWT + BOLA |
+| 18 | `POST` | `/api/vehiculos/demos/{id_demo}/movimientos` | `SE MODIFICA` | Valida pertenencia de `id_comando` a la unidad, rangos `1..10000 ms` y tipo de demo por rol |
+| 19 | `POST` | `/api/vehiculos/movimientos-demo/{id}/actualizar` | `SE MODIFICA` | Valida propiedad de la demo y rangos de duración/pausa (`CHECK`) |
+| 20 | `POST` | `/api/vehiculos/movimientos-demo/{id}/eliminar` | `SE MODIFICA` | Protege demos `FABRICA` frente a `USUARIO` y demos `PRIVADA` frente a `ADMIN` |
+| 21 | `POST` | `/api/vehiculos/{id_vehiculo}/demo` y `/demo/cancelar` | `SE MODIFICA` | Valida autorización por rol/soporte, corre en threadpool sin bloquear event loop y respeta prioridad absoluta de `DETENER (12)` |
+| + | `GET/POST` | `/api/health`, `/api/auth/*`, `/api/public/*`, `/api/invitados/*`, `/api/modelos/*`, `/api/usuarios/*`, `/api/soporte/*`, `/api/admin/dashboard`, `/api/auditoria`, `/api/vehiculos/{id}/asignar-propietario`, `/modo-exhibicion`, `/demos/{id}/movimientos/reordenar`, `/ws/dispositivo/{id}` | `SE CREA` | Nuevos endpoints modulares de Fase 4.3 y 5.5 (Auth JWT + Registro + Google Sign-In, Catálogo/Invitados, Modelos/Capacidades, Tienda, Soporte, Auditoría y canal ESP8266) |
+
+---
+
+## Migraciones SQL Incrementales (`sql/migrations/`)
+
+Scripts versionados, idempotentes y no destructivos (cero `DROP TABLE` sobre tablas con historial, cero `DEFINER`, compatibles con Amazon RDS MySQL 8.4):
+
+1. `00_precheck_respaldo.sql` — Comando `mysqldump` compatible con RDS (`--set-gtid-purged=OFF --skip-lock-tables --routines --triggers`) y conteos previos de referencia (`MAX(id_historial)`).
+2. `01_tablas_nuevas.sql` — `CREATE TABLE IF NOT EXISTS` para las 8 tablas nuevas.
+3. `02_alter_tablas_existentes.sql` — `ALTER TABLE` idempotente sobre las 6 tablas existentes con defaults seguros (`codigo_fisico = codigo`, `duracion_ms = NULL`).
+4. `03_migracion_datos_iniciales.sql` — Modelo `MOD-GRUA-12F`, 14 capacidades físicas y vinculación no destructiva.
+5. `04_procedimientos_almacenados.sql` — Los 29 procedimientos almacenados sin `DEFINER`.
+6. `05_verificacion_post_migracion.sql` — Validación de 14 tablas, 29 SPs e integridad de `historial_comandos`.
+7. `99_rollback_entorno_pruebas.sql` — Plan documentado de reversión para pruebas (advirtiendo commit implícito DDL de MySQL).
 
 ---
 

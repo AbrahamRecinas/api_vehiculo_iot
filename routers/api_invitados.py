@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
 
 from core.deps import get_optional_user, require_roles
+from core.rate_limit import rate_limit_by_ip
 from schemas.invitados import SesionInvitadoCreate
 from services import auth_service, authz_service, db_services, invitado_service
 from services.auth_service import CurrentUser
@@ -97,7 +98,11 @@ def catalogo_publico_exhibicion():
     return resultado
 
 
-@router.post("/invitados/sesiones", status_code=201)
+@router.post(
+    "/invitados/sesiones",
+    status_code=201,
+    dependencies=[Depends(rate_limit_by_ip("invitado_sesiones", max_requests=10, window_seconds=60))],
+)
 def solicitar_sesion_invitado(
     req: SesionInvitadoCreate,
     current_user: Optional[CurrentUser] = Depends(get_optional_user),

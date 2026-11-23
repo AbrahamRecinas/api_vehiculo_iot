@@ -1,18 +1,71 @@
 from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, Body, Depends
 
+from core.config import settings
 from core.deps import get_current_user
-from schemas.auth import LoginRequest, LogoutRequest, RefreshRequest, TokenResponse
+from core.rate_limit import rate_limit_by_ip
+from schemas.auth import (
+    AuthProvidersResponse,
+    GoogleLoginRequest,
+    LoginRequest,
+    LogoutRequest,
+    RefreshRequest,
+    RegisterRequest,
+    TokenResponse,
+)
 from services import auth_service, authz_service
 from services.auth_service import CurrentUser
 
 router = APIRouter(prefix="/api/auth", tags=["Autenticación"])
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.get("/providers", response_model=AuthProvidersResponse)
+def auth_providers():
+    """Expone de forma pública si Google Sign-In está habilitado y su Client ID (sin secretos)."""
+    cid = settings.GOOGLE_CLIENT_ID
+    return {
+        "google_enabled": bool(cid),
+        "google_client_id": cid or None,
+    }
+
+
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    dependencies=[Depends(rate_limit_by_ip("auth_login", max_requests=10, window_seconds=60))],
+)
 def login(req: LoginRequest, background_tasks: BackgroundTasks):
     """Autentica a un usuario (ADMIN, USUARIO o INVITADO) mediante bcrypt y emite JWT."""
     return auth_service.authenticate_user(req.correo, req.password, background_tasks=background_tasks)
+
+
+@router.post(
+    "/register",
+    response_model=TokenResponse,
+    status_code=201,
+    dependencies=[Depends(rate_limit_by_ip("auth_register", max_requests=5, window_seconds=60))],
+)
+def register(req: RegisterRequest, background_tasks: BackgroundTasks):
+    """Registro público de compradores (siempre rol='USUARIO', activo=1)."""
+    return auth_service.register_public_user(
+        req.nombre,
+        str(req.correo),
+        req.password,
+        background_tasks=background_tasks,
+    )
+
+
+@router.post(
+    "/google",
+    response_model=TokenResponse,
+    dependencies=[Depends(rate_limit_by_ip("auth_google", max_requests=5, window_seconds=60))],
+)
+def login_google(req: GoogleLoginRequest, background_tasks: BackgroundTasks):
+    """Verifica el ID Token de Google en servidor e inicia sesión o registra cuenta USUARIO."""
+    return auth_service.authenticate_google_user(
+        req.credential,
+        background_tasks=background_tasks,
+    )
 
 
 @router.post("/refresh")

@@ -25,6 +25,7 @@ class Settings:
     JWT_REFRESH_EXPIRE_DAYS: int = int(os.getenv("JWT_REFRESH_EXPIRE_DAYS", "7"))
 
     DEVICE_WS_TOKEN: str = os.getenv("DEVICE_WS_TOKEN", "")
+    GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 
     CORS_ORIGINS: list[str] = _parse_csv(
         os.getenv("CORS_ORIGINS"),

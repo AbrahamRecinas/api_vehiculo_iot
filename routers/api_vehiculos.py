@@ -1,11 +1,12 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from starlette.concurrency import run_in_threadpool
 
 from core.config import settings
 from core.deps import get_current_user, require_roles
+from core.rate_limit import get_client_ip, rate_limiter
 from database import get_db_connection
 from routers.ws_rutas import cancelar_demo_si_activa
 from schemas.comandos import ComandoBase, ComandoUpdate, MovimientoRequest
@@ -71,11 +72,13 @@ def obtener_historial(
 async def registrar_movimiento(
     id_vehiculo: int,
     req: MovimientoRequest,
+    request: Request,
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
     Ejecuta un movimiento individual (manual continuo o temporizado):
     - Valida RBAC + BOLA + soporte/invitado + comando activo del vehículo.
+    - Rate limiting 60 req/min por IP/usuario; DETENER (código físico 12) NUNCA se bloquea por seguridad física.
     - Si es DETENER (código físico 12), cancela cualquier DEMO activa con prioridad absoluta.
     - Registra el `id_comando` lógico en `historial_comandos` y emite el payload WSS congelado.
     """
@@ -87,6 +90,13 @@ async def registrar_movimiento(
     )
 
     codigo_fisico = int(comando["codigo_fisico"])
+    if codigo_fisico != settings.DETENER_CODIGO_FISICO:
+        rate_limiter.check(
+            scope="vehiculo_movimiento",
+            key=f"{get_client_ip(request)}:{current_user.id_usuario}",
+            max_requests=60,
+            window_seconds=60,
+        )
     codigo_logico = int(comando["codigo"])
     duracion_ms = int(comando["duracion_ms"]) if comando["duracion_ms"] is not None else 0
 

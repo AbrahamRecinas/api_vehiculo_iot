@@ -1,8 +1,11 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import secrets
 from typing import Any, Optional
 
 from fastapi import BackgroundTasks, HTTPException
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 import jwt
 
 from core.config import settings
@@ -10,6 +13,7 @@ from core.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    hash_password,
     verify_password,
 )
 from database import get_db_connection
@@ -215,6 +219,236 @@ def authenticate_user(
             "activo": bool(user["activo"]),
         },
     }
+
+
+def _issue_session_payload(user: dict[str, Any]) -> dict[str, Any]:
+    """Construye la respuesta de sesión JWT estándar para login, registro y Google Sign-In."""
+    uid = int(user["id_usuario"])
+    rol = str(user["rol"])
+    tv = int(user.get("token_version") or 1)
+
+    if rol == "INVITADO":
+        access_token, _, _ = create_access_token(
+            id_usuario=uid,
+            rol="INVITADO",
+            token_version=tv,
+            expires_seconds=1800,
+        )
+        return {
+            "access_token": access_token,
+            "refresh_token": None,
+            "token_type": "bearer",
+            "expires_in": 1800,
+            "usuario": {
+                "id_usuario": uid,
+                "nombre": user["nombre"],
+                "correo": user["correo"],
+                "rol": "INVITADO",
+                "activo": bool(user["activo"]),
+            },
+        }
+
+    access_token, _, _ = create_access_token(id_usuario=uid, rol=rol, token_version=tv)
+    refresh_token, _, _ = create_refresh_token(id_usuario=uid, rol=rol, token_version=tv)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": settings.JWT_ACCESS_EXPIRE_MINUTES * 60,
+        "usuario": {
+            "id_usuario": uid,
+            "nombre": user["nombre"],
+            "correo": user["correo"],
+            "rol": rol,
+            "activo": bool(user["activo"]),
+        },
+    }
+
+
+def register_public_user(
+    nombre: str,
+    correo: str,
+    password: str,
+    *,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> dict[str, Any]:
+    """
+    Registro público de clientes (siempre fuerza rol='USUARIO' y activo=1).
+    Devuelve 409 Conflict si el correo ya existe y retorna sesión JWT lista para operar.
+    """
+    nombre_limpio = nombre.strip()
+    correo_norm = correo.strip().lower()
+    if len(nombre_limpio) < 2:
+        raise HTTPException(status_code=422, detail="El nombre debe tener al menos 2 caracteres.")
+
+    existente = db_services.query_one(
+        "SELECT id_usuario FROM usuarios WHERE LOWER(correo) = %s LIMIT 1",
+        (correo_norm,),
+    )
+    if existente:
+        raise HTTPException(
+            status_code=409,
+            detail="Ya existe una cuenta registrada con ese correo electrónico.",
+        )
+
+    pwd_hash = hash_password(password)
+    try:
+        nuevo_id, _ = db_services.execute_write(
+            """
+            INSERT INTO usuarios (nombre, correo, password_hash, rol, activo, token_version)
+            VALUES (%s, %s, %s, 'USUARIO', 1, 1)
+            """,
+            (nombre_limpio, correo_norm, pwd_hash),
+        )
+    except Exception as exc:
+        raise db_services.translate_mysql_error(exc)
+
+    user_row = {
+        "id_usuario": int(nuevo_id),
+        "nombre": nombre_limpio,
+        "correo": correo_norm,
+        "rol": "USUARIO",
+        "activo": True,
+        "token_version": 1,
+    }
+    _schedule_audit(
+        background_tasks,
+        id_actor=int(nuevo_id),
+        rol_actor="USUARIO",
+        accion="REGISTRO_USUARIO",
+        recurso_tipo="AUTH",
+        recurso_id=int(nuevo_id),
+        resultado="EXITO",
+        detalle={"correo": correo_norm, "origen": "registro_publico"},
+    )
+    return _issue_session_payload(user_row)
+
+
+def verify_google_id_token(credential: str) -> dict[str, Any]:
+    """Verifica criptográficamente el ID Token emitido por Google Identity Services."""
+    client_id = settings.GOOGLE_CLIENT_ID
+    if not client_id:
+        raise HTTPException(
+            status_code=503,
+            detail="El inicio de sesión con Google no está configurado en este servidor.",
+        )
+
+    try:
+        idinfo = google_id_token.verify_oauth2_token(
+            credential,
+            google_requests.Request(),
+            client_id,
+        )
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Token de Google inválido, expirado o manipulado.",
+        )
+
+    if not isinstance(idinfo, dict):
+        raise HTTPException(status_code=401, detail="Token de Google inválido.")
+
+    if idinfo.get("aud") != client_id:
+        raise HTTPException(status_code=401, detail="El token de Google no corresponde a esta aplicación.")
+
+    if idinfo.get("email_verified") is not True:
+        raise HTTPException(status_code=401, detail="La cuenta de Google no tiene el correo verificado.")
+
+    email = str(idinfo.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=401, detail="El token de Google no incluye un correo válido.")
+
+    return {
+        "email": email,
+        "name": str(idinfo.get("name") or email.split("@")[0]).strip()[:100],
+        "sub": str(idinfo.get("sub") or ""),
+    }
+
+
+def authenticate_google_user(
+    credential: str,
+    *,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> dict[str, Any]:
+    """
+    Autentica o registra un cliente usando Google Identity Services sin alterar la tabla `usuarios`.
+    - Nuevo correo: crea rol='USUARIO', activo=1 y password_hash bcrypt aleatorio.
+    - Correo existente activo: inicia sesión respetando su rol real en BD.
+    - Correo existente inactivo: 403 Forbidden.
+    """
+    ginfo = verify_google_id_token(credential)
+    correo_norm = ginfo["email"]
+    nombre_google = ginfo["name"] or correo_norm.split("@")[0]
+
+    user = db_services.query_one(
+        """
+        SELECT id_usuario, nombre, correo, rol, activo, token_version
+          FROM usuarios
+         WHERE LOWER(correo) = %s
+         LIMIT 1
+        """,
+        (correo_norm,),
+    )
+
+    if not user:
+        pwd_hash = hash_password(secrets.token_urlsafe(32))
+        try:
+            nuevo_id, _ = db_services.execute_write(
+                """
+                INSERT INTO usuarios (nombre, correo, password_hash, rol, activo, token_version)
+                VALUES (%s, %s, %s, 'USUARIO', 1, 1)
+                """,
+                (nombre_google, correo_norm, pwd_hash),
+            )
+        except Exception as exc:
+            raise db_services.translate_mysql_error(exc)
+
+        user_row = {
+            "id_usuario": int(nuevo_id),
+            "nombre": nombre_google,
+            "correo": correo_norm,
+            "rol": "USUARIO",
+            "activo": True,
+            "token_version": 1,
+        }
+        _schedule_audit(
+            background_tasks,
+            id_actor=int(nuevo_id),
+            rol_actor="USUARIO",
+            accion="REGISTRO_GOOGLE",
+            recurso_tipo="AUTH",
+            recurso_id=int(nuevo_id),
+            resultado="EXITO",
+            detalle={"correo": correo_norm, "proveedor": "google"},
+        )
+        return _issue_session_payload(user_row)
+
+    if not bool(user["activo"]):
+        registrar_auditoria(
+            id_actor=int(user["id_usuario"]),
+            rol_actor=str(user["rol"]),
+            accion="LOGIN_GOOGLE",
+            recurso_tipo="AUTH",
+            recurso_id=int(user["id_usuario"]),
+            resultado="DENEGADO",
+            detalle={"correo": correo_norm, "motivo": "usuario_inactivo"},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="La cuenta de usuario está desactivada.",
+        )
+
+    _schedule_audit(
+        background_tasks,
+        id_actor=int(user["id_usuario"]),
+        rol_actor=str(user["rol"]),
+        accion="LOGIN_GOOGLE",
+        recurso_tipo="AUTH",
+        recurso_id=int(user["id_usuario"]),
+        resultado="EXITO",
+        detalle={"correo": correo_norm, "proveedor": "google"},
+    )
+    return _issue_session_payload(user)
 
 
 def validate_token_and_load_user(token: str, *, expected_type: str = "ACCESS") -> CurrentUser:
