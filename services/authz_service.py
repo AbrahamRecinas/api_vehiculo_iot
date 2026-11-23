@@ -1,0 +1,427 @@
+from typing import Any, Dict, Optional
+from fastapi import HTTPException
+
+from core.config import settings
+from services import db_services
+from services.auditoria_service import registrar_auditoria
+from services.auth_service import CurrentUser
+
+
+def _deny(
+    user: CurrentUser,
+    *,
+    accion: str,
+    recurso_tipo: str,
+    recurso_id: Any,
+    detail: str,
+    extra: Optional[dict[str, Any]] = None,
+) -> None:
+    registrar_auditoria(
+        id_actor=user.id_usuario,
+        rol_actor=user.rol,
+        accion=accion,
+        recurso_tipo=recurso_tipo,
+        recurso_id=recurso_id,
+        resultado="DENEGADO",
+        detalle={"motivo": detail, **(extra or {})},
+    )
+    raise HTTPException(status_code=403, detail=detail)
+
+
+def get_vehiculo_or_404(id_vehiculo: int) -> Dict[str, Any]:
+    rows = db_services.ejecutar_sp_lectura("sp_obtener_vehiculo", (id_vehiculo,))
+    if not rows:
+        raise HTTPException(status_code=404, detail="Vehículo no encontrado.")
+    return rows[0]
+
+
+def has_active_support(id_vehiculo: int, id_admin: int) -> bool:
+    row = db_services.query_one(
+        """
+        SELECT id_autorizacion
+          FROM autorizaciones_soporte
+         WHERE id_vehiculo = %s
+           AND estado = 'ACTIVA'
+           AND fecha_expiracion > CURRENT_TIMESTAMP
+           AND (id_admin_autorizado IS NULL OR id_admin_autorizado = %s)
+         LIMIT 1
+        """,
+        (id_vehiculo, id_admin),
+    )
+    return row is not None
+
+
+def get_active_guest_session(id_sesion: int) -> Optional[Dict[str, Any]]:
+    return db_services.query_one(
+        """
+        SELECT id_sesion, id_vehiculo, identificador_invitado, id_usuario_invitado,
+               fecha_inicio, fecha_expiracion, duracion_limite_seg, estado,
+               GREATEST(0, TIMESTAMPDIFF(SECOND, CURRENT_TIMESTAMP, fecha_expiracion)) AS segundos_restantes
+          FROM sesiones_invitado
+         WHERE id_sesion = %s
+           AND estado = 'ACTIVA'
+           AND fecha_expiracion > CURRENT_TIMESTAMP
+         LIMIT 1
+        """,
+        (id_sesion,),
+    )
+
+
+def assert_vehicle_read_access(
+    user: CurrentUser,
+    id_vehiculo: int,
+    *,
+    accion: str = "VER_VEHICULO",
+) -> Dict[str, Any]:
+    vehiculo = get_vehiculo_or_404(id_vehiculo)
+
+    if user.rol == "ADMIN":
+        return vehiculo
+
+    if user.rol == "USUARIO":
+        if int(vehiculo.get("id_propietario") or 0) != user.id_usuario or not bool(vehiculo.get("activo")):
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="VEHICULO",
+                recurso_id=id_vehiculo,
+                detail="No tienes permiso para acceder a esta unidad.",
+            )
+        return vehiculo
+
+    if user.rol == "INVITADO":
+        if (
+            user.id_vehiculo_invitado != id_vehiculo
+            or not user.id_sesion_invitado
+            or not get_active_guest_session(user.id_sesion_invitado)
+        ):
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="VEHICULO",
+                recurso_id=id_vehiculo,
+                detail="Solo puedes acceder a la unidad reservada durante tu sesión activa de invitado.",
+            )
+        return vehiculo
+
+    _deny(
+        user,
+        accion=accion,
+        recurso_tipo="VEHICULO",
+        recurso_id=id_vehiculo,
+        detail="Rol no autorizado.",
+    )
+    return vehiculo
+
+
+def is_owned_unit(vehiculo: Dict[str, Any]) -> bool:
+    """Verdadero si la unidad pertenece a un comprador/tienda (VENDIDO o id_propietario asignado)."""
+    return vehiculo.get("estado_comercial") == "VENDIDO" or vehiculo.get("id_propietario") is not None
+
+
+def assert_vehicle_operational_access(
+    user: CurrentUser,
+    id_vehiculo: int,
+    *,
+    accion: str = "OPERAR_VEHICULO",
+    allow_guest: bool = True,
+) -> Dict[str, Any]:
+    """
+    Valida autorización operativa (CONTROL / MONITOREO / WSS) según matriz estricta:
+    - ADMIN: unidades de la empresa (id_propietario IS NULL y DISPONIBLE/EXHIBICION);
+      unidades con propietario (VENDIDO o en EXHIBICION de tienda) SOLO con autorización ACTIVA en autorizaciones_soporte.
+    - USUARIO: solo sus unidades propias activas.
+    - INVITADO: solo su unidad reservada en sesión activa (si allow_guest=True).
+    """
+    vehiculo = get_vehiculo_or_404(id_vehiculo)
+
+    if user.rol == "ADMIN":
+        if not bool(vehiculo.get("activo")) or vehiculo.get("estado_comercial") == "INACTIVO":
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="VEHICULO",
+                recurso_id=id_vehiculo,
+                detail="La unidad está inactiva y no puede operarse.",
+            )
+        if is_owned_unit(vehiculo):
+            if not has_active_support(id_vehiculo, user.id_usuario):
+                _deny(
+                    user,
+                    accion=accion,
+                    recurso_tipo="VEHICULO",
+                    recurso_id=id_vehiculo,
+                    detail="Unidad vendida — requiere autorización temporal de soporte del propietario.",
+                )
+        return vehiculo
+
+    if user.rol == "USUARIO":
+        if int(vehiculo.get("id_propietario") or 0) != user.id_usuario or not bool(vehiculo.get("activo")):
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="VEHICULO",
+                recurso_id=id_vehiculo,
+                detail="No tienes autorización para controlar o monitorear una unidad ajena.",
+            )
+        return vehiculo
+
+    if user.rol == "INVITADO":
+        if not allow_guest:
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="VEHICULO",
+                recurso_id=id_vehiculo,
+                detail="Operación no permitida para el rol INVITADO.",
+            )
+        if (
+            user.id_vehiculo_invitado != id_vehiculo
+            or not user.id_sesion_invitado
+            or vehiculo.get("estado_comercial") != "EXHIBICION"
+            or not bool(vehiculo.get("activo"))
+            or not get_active_guest_session(user.id_sesion_invitado)
+        ):
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="VEHICULO",
+                recurso_id=id_vehiculo,
+                detail="No cuentas con una sesión de invitado vigente sobre esta unidad.",
+            )
+        return vehiculo
+
+    _deny(
+        user,
+        accion=accion,
+        recurso_tipo="VEHICULO",
+        recurso_id=id_vehiculo,
+        detail="Rol no autorizado.",
+    )
+    return vehiculo
+
+
+def assert_command_execution_allowed(
+    user: CurrentUser,
+    id_vehiculo: int,
+    id_comando: int,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    vehiculo = assert_vehicle_operational_access(
+        user,
+        id_vehiculo,
+        accion="EJECUTAR_COMANDO",
+        allow_guest=True,
+    )
+    comando = db_services.query_one(
+        """
+        SELECT id_comando, id_vehiculo, nombre, codigo, descripcion, activo,
+               codigo_fisico, duracion_ms, permitido_invitado
+          FROM comandos
+         WHERE id_comando = %s
+         LIMIT 1
+        """,
+        (id_comando,),
+    )
+    if not comando:
+        raise HTTPException(status_code=404, detail="Comando no encontrado.")
+    if int(comando["id_vehiculo"]) != id_vehiculo:
+        _deny(
+            user,
+            accion="EJECUTAR_COMANDO",
+            recurso_tipo="COMANDO",
+            recurso_id=id_comando,
+            detail="El comando no pertenece al vehículo especificado.",
+        )
+    if not bool(comando["activo"]):
+        raise HTTPException(status_code=400, detail="El comando está inactivo.")
+
+    if user.rol == "INVITADO":
+        permitido = (
+            bool(comando["permitido_invitado"])
+            or int(comando["codigo_fisico"]) == settings.DETENER_CODIGO_FISICO
+        )
+        if not permitido:
+            _deny(
+                user,
+                accion="EJECUTAR_COMANDO",
+                recurso_tipo="COMANDO",
+                recurso_id=id_comando,
+                detail="Este comando no está habilitado para sesiones de invitado.",
+            )
+
+    return vehiculo, comando
+
+
+def get_comando_or_404(id_comando: int) -> Dict[str, Any]:
+    row = db_services.query_one("SELECT * FROM comandos WHERE id_comando = %s LIMIT 1", (id_comando,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Comando no encontrado.")
+    return row
+
+
+def get_demo_or_404(id_demo: int) -> Dict[str, Any]:
+    row = db_services.query_one("SELECT * FROM demos WHERE id_demo = %s LIMIT 1", (id_demo,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Demo no encontrada.")
+    return row
+
+
+def get_demo_movimiento_or_404(id_demo_movimiento: int) -> Dict[str, Any]:
+    row = db_services.query_one(
+        "SELECT * FROM demo_movimientos WHERE id_demo_movimiento = %s LIMIT 1",
+        (id_demo_movimiento,),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Movimiento de demo no encontrado.")
+    return row
+
+
+def assert_demo_read_access(user: CurrentUser, id_demo: int) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    demo = get_demo_or_404(id_demo)
+    vehiculo = get_vehiculo_or_404(int(demo["id_vehiculo"]))
+
+    if user.rol == "INVITADO":
+        _deny(
+            user,
+            accion="VER_DEMO",
+            recurso_tipo="DEMO",
+            recurso_id=id_demo,
+            detail="El rol INVITADO no tiene acceso a demos.",
+        )
+
+    if user.rol == "ADMIN":
+        if demo["tipo"] == "PRIVADA":
+            if not is_owned_unit(vehiculo) or not has_active_support(int(vehiculo["id_vehiculo"]), user.id_usuario):
+                _deny(
+                    user,
+                    accion="VER_DEMO",
+                    recurso_tipo="DEMO",
+                    recurso_id=id_demo,
+                    detail="No puedes consultar demos privadas sin una autorización de soporte vigente.",
+                )
+        return demo, vehiculo
+
+    if user.rol == "USUARIO":
+        if int(vehiculo.get("id_propietario") or 0) != user.id_usuario or not bool(vehiculo.get("activo")):
+            _deny(
+                user,
+                accion="VER_DEMO",
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="No tienes acceso a demos de una unidad ajena.",
+            )
+        if demo["tipo"] == "PRIVADA" and int(demo.get("id_propietario") or 0) != user.id_usuario:
+            _deny(
+                user,
+                accion="VER_DEMO",
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="No tienes permiso para ver esta demo privada.",
+            )
+        return demo, vehiculo
+
+    _deny(user, accion="VER_DEMO", recurso_tipo="DEMO", recurso_id=id_demo, detail="Rol no autorizado.")
+    return demo, vehiculo
+
+
+def assert_demo_write_access(user: CurrentUser, id_demo: int, *, accion: str = "EDITAR_DEMO") -> tuple[Dict[str, Any], Dict[str, Any]]:
+    demo = get_demo_or_404(id_demo)
+    vehiculo = get_vehiculo_or_404(int(demo["id_vehiculo"]))
+
+    if user.rol == "ADMIN":
+        if demo["tipo"] != "FABRICA":
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="El administrador no puede editar ni eliminar demos PRIVADA de compradores.",
+            )
+        return demo, vehiculo
+
+    if user.rol == "USUARIO":
+        if int(vehiculo.get("id_propietario") or 0) != user.id_usuario or not bool(vehiculo.get("activo")):
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="No tienes permiso para modificar demos de una unidad ajena.",
+            )
+        if demo["tipo"] != "PRIVADA" or int(demo.get("id_propietario") or 0) != user.id_usuario:
+            _deny(
+                user,
+                accion=accion,
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="Solo puedes modificar tus propias demos PRIVADA; las demos de FABRICA son de solo lectura.",
+            )
+        return demo, vehiculo
+
+    _deny(user, accion=accion, recurso_tipo="DEMO", recurso_id=id_demo, detail="Rol no autorizado.")
+    return demo, vehiculo
+
+
+def assert_demo_execute_access(
+    user: CurrentUser,
+    id_vehiculo: int,
+    id_demo: int,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    vehiculo = assert_vehicle_operational_access(
+        user,
+        id_vehiculo,
+        accion="EJECUTAR_DEMO",
+        allow_guest=False,
+    )
+    demo = get_demo_or_404(id_demo)
+    if int(demo["id_vehiculo"]) != id_vehiculo:
+        _deny(
+            user,
+            accion="EJECUTAR_DEMO",
+            recurso_tipo="DEMO",
+            recurso_id=id_demo,
+            detail="La demo seleccionada no pertenece a este vehículo.",
+        )
+    if not bool(demo["activo"]):
+        raise HTTPException(status_code=400, detail="La demo seleccionada está inactiva.")
+
+    if user.rol == "USUARIO":
+        if demo["tipo"] == "PRIVADA" and int(demo.get("id_propietario") or 0) != user.id_usuario:
+            _deny(
+                user,
+                accion="EJECUTAR_DEMO",
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="No tienes permiso para ejecutar una demo privada ajena.",
+            )
+    elif user.rol == "ADMIN":
+        if demo["tipo"] == "PRIVADA":
+            if not is_owned_unit(vehiculo) or not has_active_support(id_vehiculo, user.id_usuario):
+                _deny(
+                    user,
+                    accion="EJECUTAR_DEMO",
+                    recurso_tipo="DEMO",
+                    recurso_id=id_demo,
+                    detail="No puedes ejecutar demos privadas sin soporte vigente.",
+                )
+    return vehiculo, demo
+
+
+def assert_command_belongs_to_demo_vehicle(
+    user: CurrentUser,
+    demo: Dict[str, Any],
+    id_comando: int,
+) -> Dict[str, Any]:
+    """Verificación obligatoria previa a sp_agregar_movimiento_demo / sp_actualizar_movimiento_demo."""
+    comando = get_comando_or_404(id_comando)
+    if int(comando["id_vehiculo"]) != int(demo["id_vehiculo"]):
+        _deny(
+            user,
+            accion="VALIDAR_COMANDO_DEMO",
+            recurso_tipo="COMANDO",
+            recurso_id=id_comando,
+            detail="El comando seleccionado no pertenece al mismo vehículo que la demo.",
+        )
+    if not bool(comando["activo"]):
+        raise HTTPException(status_code=400, detail="El comando seleccionado está inactivo.")
+    return comando
