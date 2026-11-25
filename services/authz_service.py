@@ -371,7 +371,7 @@ def assert_demo_execute_access(
         user,
         id_vehiculo,
         accion="EJECUTAR_DEMO",
-        allow_guest=False,
+        allow_guest=True,
     )
     demo = get_demo_or_404(id_demo)
     if int(demo["id_vehiculo"]) != id_vehiculo:
@@ -381,11 +381,42 @@ def assert_demo_execute_access(
             recurso_tipo="DEMO",
             recurso_id=id_demo,
             detail="La demo seleccionada no pertenece a este vehículo.",
+            extra={"id_vehiculo": id_vehiculo},
         )
     if not bool(demo["activo"]):
         raise HTTPException(status_code=400, detail="La demo seleccionada está inactiva.")
 
-    if user.rol == "USUARIO":
+    if user.rol == "INVITADO":
+        if demo["tipo"] != "FABRICA":
+            _deny(
+                user,
+                accion="EJECUTAR_DEMO",
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="El rol INVITADO solo puede ejecutar demos de fábrica.",
+                extra={"id_vehiculo": id_vehiculo},
+            )
+        restringido = db_services.query_one(
+            """
+            SELECT dm.id_demo_movimiento
+              FROM demo_movimientos dm
+              JOIN comandos c ON c.id_comando = dm.id_comando
+             WHERE dm.id_demo = %s
+               AND (c.activo = 0 OR (c.permitido_invitado = 0 AND c.codigo_fisico <> %s))
+             LIMIT 1
+            """,
+            (id_demo, settings.DETENER_CODIGO_FISICO),
+        )
+        if restringido:
+            _deny(
+                user,
+                accion="EJECUTAR_DEMO",
+                recurso_tipo="DEMO",
+                recurso_id=id_demo,
+                detail="Esta demo incluye comandos no habilitados para sesiones de invitado.",
+                extra={"id_vehiculo": id_vehiculo},
+            )
+    elif user.rol == "USUARIO":
         if demo["tipo"] == "PRIVADA" and int(demo.get("id_propietario") or 0) != user.id_usuario:
             _deny(
                 user,

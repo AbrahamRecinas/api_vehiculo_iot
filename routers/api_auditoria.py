@@ -63,9 +63,19 @@ def consultar_auditoria(
         SELECT a.id_auditoria, a.fecha_hora, a.id_actor,
                u.nombre AS nombre_actor, u.correo AS correo_actor,
                a.rol_actor, a.accion, a.recurso_tipo, a.recurso_id,
+               v.id_vehiculo AS vehiculo_id, v.nombre AS vehiculo_nombre,
                a.resultado, a.detalle_json
           FROM auditoria a
      LEFT JOIN usuarios u ON u.id_usuario = a.id_actor
+     LEFT JOIN vehiculos v
+            ON v.id_vehiculo = CASE
+                WHEN a.recurso_tipo = 'VEHICULO' AND a.recurso_id REGEXP '^[0-9]+$'
+                    THEN CAST(a.recurso_id AS UNSIGNED)
+                WHEN JSON_VALID(a.detalle_json)
+                 AND JSON_UNQUOTE(JSON_EXTRACT(a.detalle_json, '$.id_vehiculo')) REGEXP '^[0-9]+$'
+                    THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(a.detalle_json, '$.id_vehiculo')) AS UNSIGNED)
+                ELSE NULL
+            END
           {where_sql}
          ORDER BY a.fecha_hora DESC, a.id_auditoria DESC
          LIMIT %s OFFSET %s
@@ -131,12 +141,32 @@ def obtener_dashboard_admin(
     )
     ultimos_eventos = db_services.query_all(
         """
-        SELECT id_auditoria, fecha_hora, id_actor, rol_actor, accion, recurso_tipo, recurso_id, resultado
-          FROM auditoria
-         ORDER BY fecha_hora DESC, id_auditoria DESC
+        SELECT a.id_auditoria, a.fecha_hora, a.id_actor,
+               u.nombre AS nombre_actor,
+               a.rol_actor, a.accion, a.recurso_tipo, a.recurso_id,
+               v.id_vehiculo AS vehiculo_id, v.nombre AS vehiculo_nombre,
+               a.resultado, a.detalle_json
+          FROM auditoria a
+     LEFT JOIN usuarios u ON u.id_usuario = a.id_actor
+     LEFT JOIN vehiculos v
+            ON v.id_vehiculo = CASE
+                WHEN a.recurso_tipo = 'VEHICULO' AND a.recurso_id REGEXP '^[0-9]+$'
+                    THEN CAST(a.recurso_id AS UNSIGNED)
+                WHEN JSON_VALID(a.detalle_json)
+                 AND JSON_UNQUOTE(JSON_EXTRACT(a.detalle_json, '$.id_vehiculo')) REGEXP '^[0-9]+$'
+                    THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(a.detalle_json, '$.id_vehiculo')) AS UNSIGNED)
+                ELSE NULL
+            END
+         ORDER BY a.fecha_hora DESC, a.id_auditoria DESC
          LIMIT 10
         """
     )
+    for ev in ultimos_eventos:
+        if isinstance(ev.get("detalle_json"), str):
+            try:
+                ev["detalle_json"] = json.loads(ev["detalle_json"])
+            except Exception:
+                pass
 
     por_estado = {row["estado_comercial"]: int(row["cantidad"]) for row in vehiculos_estados}
     dispositivos_conectados = [

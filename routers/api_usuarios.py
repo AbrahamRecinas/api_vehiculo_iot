@@ -33,6 +33,16 @@ def crear_usuario(
     req: UsuarioCreate,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
+    if req.rol == "INVITADO":
+        invitado_existente = db_services.query_one(
+            "SELECT id_usuario FROM usuarios WHERE rol = 'INVITADO' LIMIT 1"
+        )
+        if invitado_existente:
+            raise HTTPException(
+                status_code=400,
+                detail="Ya existe la cuenta de sistema INVITADO configurada.",
+            )
+
     correo_norm = req.correo.strip().lower()
     pwd_hash = hash_password(req.password)
     try:
@@ -75,6 +85,18 @@ def actualizar_usuario(
         raise HTTPException(
             status_code=400,
             detail="No puedes desactivarte o quitarte el rol ADMIN a tu propia cuenta.",
+        )
+
+    if existente["rol"] == "INVITADO" and (not req.activo or req.rol != "INVITADO"):
+        raise HTTPException(
+            status_code=400,
+            detail="La cuenta de sistema INVITADO es requerida para las sesiones de exhibición y no puede desactivarse ni cambiar de rol.",
+        )
+
+    if existente["rol"] != "INVITADO" and req.rol == "INVITADO":
+        raise HTTPException(
+            status_code=400,
+            detail="No puedes reasignar el rol de sistema INVITADO a otra cuenta.",
         )
 
     correo_norm = req.correo.strip().lower()
@@ -142,9 +164,15 @@ def desactivar_usuario(
     if id_usuario == current_user.id_usuario:
         raise HTTPException(status_code=400, detail="No puedes desactivar tu propia cuenta.")
 
-    existente = db_services.query_one("SELECT id_usuario FROM usuarios WHERE id_usuario = %s LIMIT 1", (id_usuario,))
+    existente = db_services.query_one("SELECT id_usuario, rol FROM usuarios WHERE id_usuario = %s LIMIT 1", (id_usuario,))
     if not existente:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    if existente["rol"] == "INVITADO":
+        raise HTTPException(
+            status_code=400,
+            detail="La cuenta de sistema INVITADO está protegida y no puede desactivarse.",
+        )
 
     db_services.execute_write(
         "UPDATE usuarios SET activo = 0, token_version = token_version + 1 WHERE id_usuario = %s",

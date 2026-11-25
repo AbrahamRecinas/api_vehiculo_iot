@@ -82,7 +82,7 @@ async def registrar_movimiento(
     - Si es DETENER (código físico 12), cancela cualquier DEMO activa con prioridad absoluta.
     - Registra el `id_comando` lógico en `historial_comandos` y emite el payload WSS congelado.
     """
-    _, comando = await run_in_threadpool(
+    vehiculo, comando = await run_in_threadpool(
         authz_service.assert_command_execution_allowed,
         current_user,
         id_vehiculo,
@@ -143,6 +143,39 @@ async def registrar_movimiento(
         "timestamp": timestamp,
     }
     await manager.broadcast_to_vehiculo(id_vehiculo, evento)
+
+    accion_audit = None
+    if codigo_fisico == settings.DETENER_CODIGO_FISICO and req.es_emergencia:
+        accion_audit = "PARO_EMERGENCIA_DETENER"
+    elif current_user.rol == "INVITADO":
+        accion_audit = (
+            "DETENER_VEHICULO"
+            if codigo_fisico == settings.DETENER_CODIGO_FISICO
+            else "EJECUTAR_COMANDO"
+        )
+
+    if accion_audit:
+        detalle_mov = {
+            "id_vehiculo": id_vehiculo,
+            "vehiculo": vehiculo.get("nombre"),
+            "id_comando": int(comando["id_comando"]),
+            "comando": comando["nombre"],
+            "codigo_fisico": codigo_fisico,
+            "duracion_ms": duracion_ms,
+        }
+        if current_user.rol == "INVITADO":
+            detalle_mov["id_sesion"] = current_user.id_sesion_invitado
+            detalle_mov["identificador"] = current_user.identificador_invitado
+        await run_in_threadpool(
+            registrar_auditoria,
+            id_actor=current_user.id_usuario,
+            rol_actor=current_user.rol,
+            accion=accion_audit,
+            recurso_tipo="VEHICULO",
+            recurso_id=id_vehiculo,
+            resultado="EXITO",
+            detalle=detalle_mov,
+        )
 
     return {
         "mensaje": "Movimiento registrado y notificado exitosamente.",
@@ -943,8 +976,31 @@ def eliminar_comando(
 @router.get("/{id_vehiculo}/demos")
 def obtener_demos(
     id_vehiculo: int,
-    current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
+    current_user: CurrentUser = Depends(get_current_user),
 ):
+    if current_user.rol == "INVITADO":
+        authz_service.assert_vehicle_operational_access(
+            current_user, id_vehiculo, accion="VER_DEMOS", allow_guest=True
+        )
+        return db_services.query_all(
+            """
+            SELECT d.*
+              FROM demos d
+             WHERE d.id_vehiculo = %s
+               AND d.activo = 1
+               AND d.tipo = 'FABRICA'
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM demo_movimientos dm
+                     JOIN comandos c ON c.id_comando = dm.id_comando
+                    WHERE dm.id_demo = d.id_demo
+                      AND (c.activo = 0 OR (c.permitido_invitado = 0 AND c.codigo_fisico <> %s))
+               )
+             ORDER BY d.id_demo ASC
+            """,
+            (id_vehiculo, settings.DETENER_CODIGO_FISICO),
+        )
+
     vehiculo = authz_service.assert_vehicle_read_access(
         current_user, id_vehiculo, accion="VER_DEMOS"
     )
