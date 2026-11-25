@@ -61,7 +61,7 @@ async def websocket_endpoint(
         return
 
     try:
-        await run_in_threadpool(
+        vehiculo = await run_in_threadpool(
             authz_service.assert_vehicle_operational_access,
             current_user,
             id_vehiculo,
@@ -82,6 +82,23 @@ async def websocket_endpoint(
         id_sesion_invitado=current_user.id_sesion_invitado,
         identificador_invitado=current_user.identificador_invitado,
     )
+
+    if current_user.rol == "INVITADO":
+        await run_in_threadpool(
+            registrar_auditoria,
+            id_actor=current_user.id_usuario,
+            rol_actor="INVITADO",
+            accion="CONECTAR_WSS",
+            recurso_tipo="VEHICULO",
+            recurso_id=id_vehiculo,
+            resultado="EXITO",
+            detalle={
+                "id_vehiculo": id_vehiculo,
+                "vehiculo": vehiculo.get("nombre"),
+                "id_sesion": current_user.id_sesion_invitado,
+                "identificador": current_user.identificador_invitado,
+            },
+        )
 
     try:
         estado_actual = await run_in_threadpool(
@@ -234,7 +251,7 @@ async def iniciar_demo(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Inicia la secuencia DEMO validando RBAC/propiedad/soporte y exclusividad por vehículo."""
-    _, demo = await run_in_threadpool(
+    vehiculo, demo = await run_in_threadpool(
         authz_service.assert_demo_execute_access,
         current_user,
         id_vehiculo,
@@ -256,6 +273,17 @@ async def iniciar_demo(
             motivo="TIENDA_INICIO_DEMO",
         )
 
+    detalle_demo = {
+        "id_vehiculo": id_vehiculo,
+        "vehiculo": vehiculo.get("nombre"),
+        "nombre_demo": demo.get("nombre"),
+        "tipo_demo": demo["tipo"],
+        "pasos": len(movimientos),
+    }
+    if current_user.rol == "INVITADO":
+        detalle_demo["id_sesion"] = current_user.id_sesion_invitado
+        detalle_demo["identificador"] = current_user.identificador_invitado
+
     await run_in_threadpool(
         registrar_auditoria,
         id_actor=current_user.id_usuario,
@@ -264,7 +292,7 @@ async def iniciar_demo(
         recurso_tipo="DEMO",
         recurso_id=req.id_demo,
         resultado="EXITO",
-        detalle={"id_vehiculo": id_vehiculo, "tipo_demo": demo["tipo"], "pasos": len(movimientos)},
+        detalle=detalle_demo,
     )
 
     tarea = asyncio.create_task(ejecutar_secuencia_demo(id_vehiculo, req.id_demo, movimientos))
@@ -278,12 +306,12 @@ async def cancelar_demo(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Cancela una DEMO en ejecución, emite DETENER (12) al hardware y avisa por WSS."""
-    await run_in_threadpool(
+    vehiculo = await run_in_threadpool(
         authz_service.assert_vehicle_operational_access,
         current_user,
         id_vehiculo,
         accion="CANCELAR_DEMO",
-        allow_guest=False,
+        allow_guest=True,
     )
 
     tarea = demos_activas.get(id_vehiculo)
@@ -306,6 +334,15 @@ async def cancelar_demo(
         },
     )
 
+    detalle_cancel = {
+        "id_vehiculo": id_vehiculo,
+        "vehiculo": vehiculo.get("nombre"),
+        "motivo": "cancelacion_manual",
+    }
+    if current_user.rol == "INVITADO":
+        detalle_cancel["id_sesion"] = current_user.id_sesion_invitado
+        detalle_cancel["identificador"] = current_user.identificador_invitado
+
     await run_in_threadpool(
         registrar_auditoria,
         id_actor=current_user.id_usuario,
@@ -314,7 +351,7 @@ async def cancelar_demo(
         recurso_tipo="VEHICULO",
         recurso_id=id_vehiculo,
         resultado="EXITO",
-        detalle={"motivo": "cancelacion_manual"},
+        detalle=detalle_cancel,
     )
     return {"mensaje": "Solicitud de cancelación de DEMO enviada y hardware detenido."}
 

@@ -24,3 +24,4 @@ class ComandoUpdate(ComandoBase):
 
 class MovimientoRequest(BaseModel):
     id_comando: int = Field(..., ge=1)
+    es_emergencia: bool = False

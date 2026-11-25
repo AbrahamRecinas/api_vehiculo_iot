@@ -115,6 +115,11 @@ def iniciar_sesion_invitado(
 ) -> Dict[str, Any]:
     guest_user = _resolve_guest_account(current_user)
     identificador = (identificador_invitado or f"guest-{uuid.uuid4().hex[:12]}").strip()[:64]
+    veh_row = db_services.query_one(
+        "SELECT nombre FROM vehiculos WHERE id_vehiculo = %s LIMIT 1",
+        (id_vehiculo,),
+    )
+    vehiculo_nombre = veh_row["nombre"] if veh_row else None
 
     try:
         id_sesion = db_services.ejecutar_sp_escritura(
@@ -129,7 +134,12 @@ def iniciar_sesion_invitado(
             recurso_tipo="VEHICULO",
             recurso_id=id_vehiculo,
             resultado="DENEGADO",
-            detalle={"identificador": identificador, "error": type(exc).__name__},
+            detalle={
+                "id_vehiculo": id_vehiculo,
+                "vehiculo": vehiculo_nombre,
+                "identificador": identificador,
+                "error": type(exc).__name__,
+            },
         )
         raise db_services.translate_mysql_error(exc, sqlstate_45000_status=409)
 
@@ -166,6 +176,8 @@ def iniciar_sesion_invitado(
         resultado="EXITO",
         detalle={
             "id_vehiculo": id_vehiculo,
+            "vehiculo": vehiculo_nombre,
+            "id_sesion": int(id_sesion),
             "identificador": identificador,
             "duracion_limite_seg": duracion_limite_seg,
         },
@@ -264,15 +276,36 @@ async def cerrar_sesion_invitado(
             code=4401,
             reason=f"Sesión {estado_final.lower()}",
         )
+        meta_sesion = await run_in_threadpool(
+            db_services.query_one,
+            """
+            SELECT s.id_usuario_invitado, s.identificador_invitado, v.nombre AS vehiculo_nombre
+              FROM sesiones_invitado s
+              JOIN vehiculos v ON v.id_vehiculo = s.id_vehiculo
+             WHERE s.id_sesion = %s
+             LIMIT 1
+            """,
+            (int(id_sesion),),
+        )
+        resolved_actor_id = actor_id
+        if resolved_actor_id is None and actor_rol == "INVITADO" and meta_sesion:
+            resolved_actor_id = meta_sesion.get("id_usuario_invitado")
         await run_in_threadpool(
             registrar_auditoria,
-            id_actor=actor_id,
+            id_actor=resolved_actor_id,
             rol_actor=actor_rol,
             accion="CERRAR_SESION_INVITADO",
             recurso_tipo="SESION_INVITADO",
             recurso_id=int(id_sesion),
             resultado="EXITO",
-            detalle={"id_vehiculo": id_vehiculo, "estado_final": estado_final, "motivo": motivo},
+            detalle={
+                "id_vehiculo": id_vehiculo,
+                "vehiculo": meta_sesion.get("vehiculo_nombre") if meta_sesion else None,
+                "id_sesion": int(id_sesion),
+                "identificador": meta_sesion.get("identificador_invitado") if meta_sesion else None,
+                "estado_final": estado_final,
+                "motivo": motivo,
+            },
         )
 
     return cerrada
