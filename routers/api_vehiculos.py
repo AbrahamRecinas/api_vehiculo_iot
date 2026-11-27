@@ -835,23 +835,6 @@ def obtener_estado(
 # ==============================================================================
 # COMANDOS (Base protegidos vs Temporizados personalizados v2)
 # ==============================================================================
-def _anotar_base_activa_comandos(rows: list[dict], detener_codigo_fisico: int) -> list[dict]:
-    inactive_bases = {
-        int(r.get("codigo_fisico") or r.get("codigo") or 0)
-        for r in (rows or [])
-        if (r.get("duracion_ms") is None or int(r.get("duracion_ms") or 0) == 0)
-        and not bool(r.get("activo"))
-        and int(r.get("codigo_fisico") or r.get("codigo") or 0) != detener_codigo_fisico
-    }
-    annotated: list[dict] = []
-    for r in rows or []:
-        cf = int(r.get("codigo_fisico") or r.get("codigo") or 0)
-        item = dict(r)
-        item["base_activa"] = (cf == detener_codigo_fisico) or (cf not in inactive_bases)
-        annotated.append(item)
-    return annotated
-
-
 @router.get("/{id_vehiculo}/comandos")
 def obtener_comandos(
     id_vehiculo: int,
@@ -861,7 +844,7 @@ def obtener_comandos(
         current_user, id_vehiculo, accion="VER_COMANDOS"
     )
     rows = db_services.ejecutar_sp_lectura("sp_obtener_comandos_vehiculo", (id_vehiculo,))
-    annotated = _anotar_base_activa_comandos(rows, settings.DETENER_CODIGO_FISICO)
+    annotated = authz_service.annotate_commands_effective_state(id_vehiculo, rows)
     if current_user.rol == "INVITADO":
         return [
             r
@@ -951,9 +934,12 @@ async def crear_comando(
     comandos_actuales = await run_in_threadpool(
         db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (id_vehiculo,)
     )
+    comandos_anotados = await run_in_threadpool(
+        authz_service.annotate_commands_effective_state, id_vehiculo, comandos_actuales
+    )
     await manager.broadcast_comandos_actualizados(
         id_vehiculo,
-        comandos_actuales,
+        comandos_anotados,
         detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
         motivo="COMANDO_CREADO",
     )
@@ -1099,9 +1085,12 @@ async def actualizar_comando(
     comandos_actuales = await run_in_threadpool(
         db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (id_vehiculo,)
     )
+    comandos_anotados = await run_in_threadpool(
+        authz_service.annotate_commands_effective_state, id_vehiculo, comandos_actuales
+    )
     await manager.broadcast_comandos_actualizados(
         id_vehiculo,
-        comandos_actuales,
+        comandos_anotados,
         detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
         motivo="COMANDO_ACTUALIZADO",
     )
@@ -1170,9 +1159,12 @@ async def eliminar_comando(
     comandos_actuales = await run_in_threadpool(
         db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (id_vehiculo,)
     )
+    comandos_anotados = await run_in_threadpool(
+        authz_service.annotate_commands_effective_state, id_vehiculo, comandos_actuales
+    )
     await manager.broadcast_comandos_actualizados(
         id_vehiculo,
-        comandos_actuales,
+        comandos_anotados,
         detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
         motivo="COMANDO_ELIMINADO",
     )

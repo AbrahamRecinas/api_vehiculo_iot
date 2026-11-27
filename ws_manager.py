@@ -166,7 +166,12 @@ class ConnectionManager:
         for c in comandos or []:
             cf = int(c.get("codigo_fisico") or c.get("codigo") or 0)
             item = dict(c)
-            item["base_activa"] = (cf == detener_codigo_fisico) or (cf not in inactive_bases)
+            if "capacidad_activa" not in item:
+                item["capacidad_activa"] = True
+            if "base_activa" not in item:
+                item["base_activa"] = (cf == detener_codigo_fisico) or (
+                    bool(item["capacidad_activa"]) and (cf not in inactive_bases)
+                )
             annotated_cmds.append(item)
 
         full_payload = json.dumps(

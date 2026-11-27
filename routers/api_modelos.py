@@ -1,11 +1,15 @@
 import json
 from fastapi import APIRouter, Depends, HTTPException
+from starlette.concurrency import run_in_threadpool
 
+from core.config import settings
 from core.deps import get_current_user, require_roles
+from core.exceptions import CodedHTTPException
 from schemas.modelos import CapacidadCreate, CapacidadUpdate, ModeloCreate, ModeloUpdate
-from services import db_services
+from services import authz_service, db_services, invitado_service
 from services.auditoria_service import registrar_auditoria
 from services.auth_service import CurrentUser
+from ws_manager import manager
 
 router = APIRouter(prefix="/api/modelos", tags=["Modelos y Capacidades"])
 
@@ -190,18 +194,70 @@ def listar_capacidades_modelo(
     )
 
 
+async def _propagar_cambio_capacidad(
+    id_modelo: int,
+    codigos_afectados: set[int],
+    *,
+    deshabilitada: bool,
+    motivo: str,
+) -> None:
+    vehiculos = await run_in_threadpool(
+        db_services.query_all,
+        "SELECT id_vehiculo FROM vehiculos WHERE id_modelo = %s AND activo = 1",
+        (id_modelo,),
+    )
+    for v in vehiculos or []:
+        vid = int(v["id_vehiculo"])
+        if deshabilitada and codigos_afectados:
+            estado_actual = await run_in_threadpool(
+                db_services.query_one,
+                """
+                SELECT c.codigo_fisico
+                  FROM estado_vehiculo e
+                  JOIN comandos c ON c.id_comando = e.id_comando
+                 WHERE e.id_vehiculo = %s
+                 LIMIT 1
+                """,
+                (vid,),
+            )
+            cf_actual = int(estado_actual.get("codigo_fisico") or 0) if estado_actual else 0
+            if cf_actual in codigos_afectados and cf_actual != settings.DETENER_CODIGO_FISICO:
+                await invitado_service.emitir_detener_hardware(
+                    vid,
+                    motivo=motivo,
+                    registrar_historial=False,
+                )
+
+        if manager.browser_count(vid) > 0:
+            raw_cmds = await run_in_threadpool(
+                db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (vid,)
+            )
+            annotated = await run_in_threadpool(
+                authz_service.annotate_commands_effective_state, vid, raw_cmds
+            )
+            await manager.broadcast_comandos_actualizados(
+                vid,
+                annotated,
+                detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
+                motivo=motivo,
+            )
+
+
 @router.post("/{id_modelo}/capacidades", status_code=201)
-def crear_capacidad(
+async def crear_capacidad(
     id_modelo: int,
     req: CapacidadCreate,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
-    modelo = db_services.query_one("SELECT id_modelo FROM modelos WHERE id_modelo = %s LIMIT 1", (id_modelo,))
+    modelo = await run_in_threadpool(
+        db_services.query_one, "SELECT id_modelo FROM modelos WHERE id_modelo = %s LIMIT 1", (id_modelo,)
+    )
     if not modelo:
         raise HTTPException(status_code=404, detail="Modelo no encontrado.")
 
     try:
-        nuevo_id, _ = db_services.execute_write(
+        nuevo_id, _ = await run_in_threadpool(
+            db_services.execute_write,
             """
             INSERT INTO modelo_capacidades
                 (id_modelo, codigo_fisico, nombre_base, descripcion, permite_temporizado, permitido_invitado_default, activo)
@@ -220,7 +276,15 @@ def crear_capacidad(
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    registrar_auditoria(
+    await _propagar_cambio_capacidad(
+        id_modelo,
+        {int(req.codigo_fisico)},
+        deshabilitada=not bool(req.activo),
+        motivo="CAPACIDAD_MODELO_CREADA",
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="CREAR_CAPACIDAD_MODELO",
@@ -233,20 +297,32 @@ def crear_capacidad(
 
 
 @router.post("/capacidades/{id_capacidad}/actualizar")
-def actualizar_capacidad(
+async def actualizar_capacidad(
     id_capacidad: int,
     req: CapacidadUpdate,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
-    existente = db_services.query_one(
-        "SELECT id_capacidad, id_modelo FROM modelo_capacidades WHERE id_capacidad = %s LIMIT 1",
+    existente = await run_in_threadpool(
+        db_services.query_one,
+        "SELECT id_capacidad, id_modelo, codigo_fisico FROM modelo_capacidades WHERE id_capacidad = %s LIMIT 1",
         (id_capacidad,),
     )
     if not existente:
         raise HTTPException(status_code=404, detail="Capacidad no encontrada.")
 
+    prev_cf = int(existente["codigo_fisico"])
+    if prev_cf == settings.DETENER_CODIGO_FISICO:
+        if (not req.activo) or req.codigo_fisico != settings.DETENER_CODIGO_FISICO:
+            raise CodedHTTPException(
+                400,
+                "El paro de emergencia (DETENER, código 12) no puede desactivarse ni modificarse por seguridad.",
+                code="DETENER_PROTEGIDO",
+                extra={"id_capacidad": id_capacidad, "codigo_fisico": prev_cf},
+            )
+
     try:
-        db_services.execute_write(
+        await run_in_threadpool(
+            db_services.execute_write,
             """
             UPDATE modelo_capacidades
                SET codigo_fisico = %s,
@@ -270,42 +346,79 @@ def actualizar_capacidad(
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    registrar_auditoria(
+    id_modelo = int(existente["id_modelo"])
+    deshabilitada = (not bool(req.activo)) or (req.codigo_fisico != prev_cf)
+    await _propagar_cambio_capacidad(
+        id_modelo,
+        {prev_cf, int(req.codigo_fisico)},
+        deshabilitada=deshabilitada,
+        motivo="CAPACIDAD_MODELO_ACTUALIZADA",
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ACTUALIZAR_CAPACIDAD_MODELO",
         recurso_tipo="MODELO_CAPACIDAD",
         recurso_id=id_capacidad,
         resultado="EXITO",
-        detalle={"id_modelo": existente["id_modelo"], "codigo_fisico": req.codigo_fisico},
+        detalle={
+            "id_modelo": id_modelo,
+            "codigo_fisico": req.codigo_fisico,
+            "activo": req.activo,
+        },
     )
     return {"mensaje": "Capacidad actualizada correctamente."}
 
 
 @router.post("/capacidades/{id_capacidad}/eliminar")
-def eliminar_capacidad(
+async def eliminar_capacidad(
     id_capacidad: int,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
-    existente = db_services.query_one(
+    existente = await run_in_threadpool(
+        db_services.query_one,
         "SELECT id_capacidad, id_modelo, codigo_fisico FROM modelo_capacidades WHERE id_capacidad = %s LIMIT 1",
         (id_capacidad,),
     )
     if not existente:
         raise HTTPException(status_code=404, detail="Capacidad no encontrada.")
 
+    cf = int(existente["codigo_fisico"])
+    if cf == settings.DETENER_CODIGO_FISICO:
+        raise CodedHTTPException(
+            400,
+            "El paro de emergencia (DETENER, código 12) no puede eliminarse por seguridad.",
+            code="DETENER_PROTEGIDO",
+            extra={"id_capacidad": id_capacidad, "codigo_fisico": cf},
+        )
+
     try:
-        db_services.execute_write("DELETE FROM modelo_capacidades WHERE id_capacidad = %s", (id_capacidad,))
+        await run_in_threadpool(
+            db_services.execute_write,
+            "DELETE FROM modelo_capacidades WHERE id_capacidad = %s",
+            (id_capacidad,),
+        )
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    registrar_auditoria(
+    id_modelo = int(existente["id_modelo"])
+    await _propagar_cambio_capacidad(
+        id_modelo,
+        {cf},
+        deshabilitada=True,
+        motivo="CAPACIDAD_MODELO_ELIMINADA",
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ELIMINAR_CAPACIDAD_MODELO",
         recurso_tipo="MODELO_CAPACIDAD",
         recurso_id=id_capacidad,
         resultado="EXITO",
-        detalle={"id_modelo": existente["id_modelo"], "codigo_fisico": existente["codigo_fisico"]},
+        detalle={"id_modelo": id_modelo, "codigo_fisico": cf},
     )
     return {"mensaje": "Capacidad eliminada correctamente."}

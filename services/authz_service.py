@@ -148,6 +148,65 @@ def is_detener_base_command(comando: Dict[str, Any]) -> bool:
     return cf == settings.DETENER_CODIGO_FISICO and comando.get("duracion_ms") is None
 
 
+def get_model_capability_state(id_modelo: Optional[int]) -> tuple[bool, set[int], dict[int, dict[str, Any]]]:
+    """Devuelve (tiene_capacidades, codigos_fisicos_activos, mapa_codigo_a_capacidad)."""
+    if id_modelo is None:
+        return False, set(), {}
+    caps = db_services.query_all(
+        """
+        SELECT id_capacidad, codigo_fisico, nombre_base, permite_temporizado, activo
+          FROM modelo_capacidades
+         WHERE id_modelo = %s
+        """,
+        (id_modelo,),
+    )
+    if not caps:
+        return False, set(), {}
+    cap_map: dict[int, dict[str, Any]] = {}
+    activos: set[int] = set()
+    for c in caps:
+        cf = int(c["codigo_fisico"])
+        cap_map[cf] = c
+        if bool(c.get("activo")):
+            activos.add(cf)
+    return True, activos, cap_map
+
+
+def annotate_commands_effective_state(id_vehiculo: int, rows: list[dict]) -> list[dict]:
+    """Anota cada comando con `capacidad_activa` (según modelo) y `base_activa` (modelo + comando base)."""
+    veh = db_services.query_one(
+        "SELECT id_modelo FROM vehiculos WHERE id_vehiculo = %s LIMIT 1",
+        (id_vehiculo,),
+    )
+    id_modelo = veh.get("id_modelo") if veh else None
+    has_caps, active_caps, _ = get_model_capability_state(id_modelo)
+
+    inactive_bases = {
+        int(r.get("codigo_fisico") or r.get("codigo") or 0)
+        for r in (rows or [])
+        if (r.get("duracion_ms") is None or int(r.get("duracion_ms") or 0) == 0)
+        and not bool(r.get("activo"))
+        and int(r.get("codigo_fisico") or r.get("codigo") or 0) != settings.DETENER_CODIGO_FISICO
+    }
+
+    annotated: list[dict] = []
+    for r in rows or []:
+        cf = int(r.get("codigo_fisico") or r.get("codigo") or 0)
+        cap_activa = (
+            cf == settings.DETENER_CODIGO_FISICO
+            or (not has_caps)
+            or (cf in active_caps)
+        )
+        base_activa = (cf == settings.DETENER_CODIGO_FISICO) or (
+            cap_activa and (cf not in inactive_bases)
+        )
+        item = dict(r)
+        item["capacidad_activa"] = cap_activa
+        item["base_activa"] = base_activa
+        annotated.append(item)
+    return annotated
+
+
 def assert_command_and_base_active(
     comando: Dict[str, Any],
     id_vehiculo: int,
@@ -157,6 +216,31 @@ def assert_command_and_base_active(
     cf = int(comando.get("codigo_fisico") or comando.get("codigo") or 0)
     if cf == settings.DETENER_CODIGO_FISICO:
         return
+
+    veh = db_services.query_one(
+        "SELECT id_modelo FROM vehiculos WHERE id_vehiculo = %s LIMIT 1",
+        (id_vehiculo,),
+    )
+    id_modelo = veh.get("id_modelo") if veh else None
+    has_caps, active_caps, cap_map = get_model_capability_state(id_modelo)
+    if has_caps and cf not in active_caps:
+        cap_info = cap_map.get(cf)
+        cap_name = str(
+            (cap_info.get("nombre_base") if cap_info else None)
+            or comando.get("nombre")
+            or f"CMD {cf}"
+        )
+        raise CodedHTTPException(
+            400,
+            detail_override or f"La capacidad física '{cap_name}' está deshabilitada en el modelo.",
+            code="COMANDO_INACTIVO",
+            extra={
+                "id_comando": int(comando["id_comando"]),
+                "codigo_fisico": cf,
+                "comando": cap_name,
+                "origen": "MODELO_CAPACIDAD",
+            },
+        )
 
     nombre_cmd = str(comando.get("nombre") or f"CMD {cf}")
     if not bool(comando.get("activo")):
