@@ -1,10 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException
 
 from core.deps import require_roles
+from routers.ws_rutas import cancelar_demo_si_activa
 from schemas.soporte import SoporteOtorgarRequest
-from services import authz_service, db_services
+from services import authz_service, db_services, invitado_service
 from services.auditoria_service import registrar_auditoria
 from services.auth_service import CurrentUser
+from ws_manager import manager
 
 router = APIRouter(prefix="/api", tags=["Autorizaciones de Soporte"])
 
@@ -125,7 +127,7 @@ def otorgar_autorizacion_soporte(
 
 
 @router.post("/soporte/{id_autorizacion}/revocar")
-def revocar_autorizacion_soporte(
+async def revocar_autorizacion_soporte(
     id_autorizacion: int,
     current_user: CurrentUser = Depends(require_roles("USUARIO")),
 ):
@@ -165,6 +167,27 @@ def revocar_autorizacion_soporte(
     if actualizadas == 0:
         raise HTTPException(status_code=409, detail="La autorización ya no se encuentra ACTIVA.")
 
+    id_vehiculo = int(aut["id_vehiculo"])
+    cerrados = 0
+    for c in list(manager.browser_connections.get(id_vehiculo, [])):
+        if c.rol == "ADMIN" and not authz_service.has_active_support(id_vehiculo, c.id_usuario):
+            res = await manager.close_matching_browsers(
+                id_vehiculo=id_vehiculo,
+                id_usuario=c.id_usuario,
+                roles={"ADMIN"},
+                code=4403,
+                error_code="SOPORTE_REVOCADO",
+                reason="Autorización de soporte revocada por el propietario",
+            )
+            cerrados += len(res)
+    if cerrados > 0:
+        await cancelar_demo_si_activa(id_vehiculo)
+        await invitado_service.emitir_detener_hardware(
+            id_vehiculo,
+            motivo="SOPORTE_REVOCADO",
+            registrar_historial=False,
+        )
+
     registrar_auditoria(
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
@@ -172,6 +195,6 @@ def revocar_autorizacion_soporte(
         recurso_tipo="AUTORIZACION_SOPORTE",
         recurso_id=id_autorizacion,
         resultado="EXITO",
-        detalle={"id_vehiculo": aut["id_vehiculo"]},
+        detalle={"id_vehiculo": id_vehiculo},
     )
     return {"mensaje": "Autorización de soporte revocada correctamente."}

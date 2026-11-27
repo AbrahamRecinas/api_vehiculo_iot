@@ -2,6 +2,7 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException
 
 from core.config import settings
+from core.exceptions import CodedHTTPException
 from services import db_services
 from services.auditoria_service import registrar_auditoria
 from services.auth_service import CurrentUser
@@ -119,6 +120,84 @@ def is_owned_unit(vehiculo: Dict[str, Any]) -> bool:
     return vehiculo.get("estado_comercial") == "VENDIDO" or vehiculo.get("id_propietario") is not None
 
 
+def _raise_unit_inactive(
+    user: CurrentUser,
+    *,
+    id_vehiculo: int,
+    accion: str,
+) -> None:
+    registrar_auditoria(
+        id_actor=user.id_usuario,
+        rol_actor=user.rol,
+        accion=accion,
+        recurso_tipo="VEHICULO",
+        recurso_id=id_vehiculo,
+        resultado="DENEGADO",
+        detalle={"motivo": "unidad_inactiva"},
+    )
+    raise CodedHTTPException(
+        403,
+        "La unidad está inactiva y no puede operarse.",
+        code="UNIDAD_INACTIVA",
+        extra={"id_vehiculo": id_vehiculo},
+    )
+
+
+def is_detener_base_command(comando: Dict[str, Any]) -> bool:
+    cf = int(comando.get("codigo_fisico") or comando.get("codigo") or 0)
+    return cf == settings.DETENER_CODIGO_FISICO and comando.get("duracion_ms") is None
+
+
+def assert_command_and_base_active(
+    comando: Dict[str, Any],
+    id_vehiculo: int,
+    *,
+    detail_override: Optional[str] = None,
+) -> None:
+    cf = int(comando.get("codigo_fisico") or comando.get("codigo") or 0)
+    if cf == settings.DETENER_CODIGO_FISICO:
+        return
+
+    nombre_cmd = str(comando.get("nombre") or f"CMD {cf}")
+    if not bool(comando.get("activo")):
+        raise CodedHTTPException(
+            400,
+            detail_override or f"El movimiento '{nombre_cmd}' está deshabilitado por el administrador.",
+            code="COMANDO_INACTIVO",
+            extra={
+                "id_comando": int(comando["id_comando"]),
+                "codigo_fisico": cf,
+                "comando": nombre_cmd,
+            },
+        )
+
+    if comando.get("duracion_ms") is not None:
+        base = db_services.query_one(
+            """
+            SELECT id_comando, nombre, activo
+              FROM comandos
+             WHERE id_vehiculo = %s
+               AND codigo_fisico = %s
+               AND duracion_ms IS NULL
+             LIMIT 1
+            """,
+            (id_vehiculo, cf),
+        )
+        if base and not bool(base["activo"]):
+            raise CodedHTTPException(
+                400,
+                detail_override
+                or f"El movimiento base '{base['nombre']}' está deshabilitado por el administrador.",
+                code="COMANDO_INACTIVO",
+                extra={
+                    "id_comando": int(comando["id_comando"]),
+                    "id_comando_base": int(base["id_comando"]),
+                    "codigo_fisico": cf,
+                    "comando": base["nombre"],
+                },
+            )
+
+
 def assert_vehicle_operational_access(
     user: CurrentUser,
     id_vehiculo: int,
@@ -128,22 +207,16 @@ def assert_vehicle_operational_access(
 ) -> Dict[str, Any]:
     """
     Valida autorización operativa (CONTROL / MONITOREO / WSS) según matriz estricta:
-    - ADMIN: unidades de la empresa (id_propietario IS NULL y DISPONIBLE/EXHIBICION);
-      unidades con propietario (VENDIDO o en EXHIBICION de tienda) SOLO con autorización ACTIVA en autorizaciones_soporte.
+    - ADMIN: unidades activas de la empresa; unidades con propietario SOLO con autorización ACTIVA en autorizaciones_soporte.
     - USUARIO: solo sus unidades propias activas.
-    - INVITADO: solo su unidad reservada en sesión activa (si allow_guest=True).
+    - INVITADO: solo su unidad reservada activa en EXHIBICION (si allow_guest=True).
     """
     vehiculo = get_vehiculo_or_404(id_vehiculo)
+    unidad_inactiva = (not bool(vehiculo.get("activo"))) or vehiculo.get("estado_comercial") == "INACTIVO"
 
     if user.rol == "ADMIN":
-        if not bool(vehiculo.get("activo")) or vehiculo.get("estado_comercial") == "INACTIVO":
-            _deny(
-                user,
-                accion=accion,
-                recurso_tipo="VEHICULO",
-                recurso_id=id_vehiculo,
-                detail="La unidad está inactiva y no puede operarse.",
-            )
+        if unidad_inactiva:
+            _raise_unit_inactive(user, id_vehiculo=id_vehiculo, accion=accion)
         if is_owned_unit(vehiculo):
             if not has_active_support(id_vehiculo, user.id_usuario):
                 _deny(
@@ -156,7 +229,7 @@ def assert_vehicle_operational_access(
         return vehiculo
 
     if user.rol == "USUARIO":
-        if int(vehiculo.get("id_propietario") or 0) != user.id_usuario or not bool(vehiculo.get("activo")):
+        if int(vehiculo.get("id_propietario") or 0) != user.id_usuario:
             _deny(
                 user,
                 accion=accion,
@@ -164,6 +237,8 @@ def assert_vehicle_operational_access(
                 recurso_id=id_vehiculo,
                 detail="No tienes autorización para controlar o monitorear una unidad ajena.",
             )
+        if unidad_inactiva:
+            _raise_unit_inactive(user, id_vehiculo=id_vehiculo, accion=accion)
         return vehiculo
 
     if user.rol == "INVITADO":
@@ -179,7 +254,6 @@ def assert_vehicle_operational_access(
             user.id_vehiculo_invitado != id_vehiculo
             or not user.id_sesion_invitado
             or vehiculo.get("estado_comercial") != "EXHIBICION"
-            or not bool(vehiculo.get("activo"))
             or not get_active_guest_session(user.id_sesion_invitado)
         ):
             _deny(
@@ -189,6 +263,8 @@ def assert_vehicle_operational_access(
                 recurso_id=id_vehiculo,
                 detail="No cuentas con una sesión de invitado vigente sobre esta unidad.",
             )
+        if unidad_inactiva:
+            _raise_unit_inactive(user, id_vehiculo=id_vehiculo, accion=accion)
         return vehiculo
 
     _deny(
@@ -232,8 +308,8 @@ def assert_command_execution_allowed(
             recurso_id=id_comando,
             detail="El comando no pertenece al vehículo especificado.",
         )
-    if not bool(comando["activo"]):
-        raise HTTPException(status_code=400, detail="El comando está inactivo.")
+
+    assert_command_and_base_active(comando, id_vehiculo)
 
     if user.rol == "INVITADO":
         permitido = (
@@ -384,7 +460,30 @@ def assert_demo_execute_access(
             extra={"id_vehiculo": id_vehiculo},
         )
     if not bool(demo["activo"]):
-        raise HTTPException(status_code=400, detail="La demo seleccionada está inactiva.")
+        raise CodedHTTPException(
+            400,
+            "La demo seleccionada está inactiva.",
+            code="DEMO_INACTIVA",
+            extra={"id_demo": id_demo},
+        )
+
+    pasos = db_services.query_all(
+        """
+        SELECT dm.id_demo_movimiento, dm.orden,
+               c.id_comando, c.nombre, c.codigo, c.codigo_fisico, c.duracion_ms, c.activo
+          FROM demo_movimientos dm
+          JOIN comandos c ON c.id_comando = dm.id_comando
+         WHERE dm.id_demo = %s
+         ORDER BY dm.orden ASC
+        """,
+        (id_demo,),
+    )
+    for paso in pasos:
+        assert_command_and_base_active(
+            paso,
+            id_vehiculo,
+            detail_override=f"La demo no puede ejecutarse porque el movimiento '{paso['nombre']}' está deshabilitado.",
+        )
 
     if user.rol == "INVITADO":
         if demo["tipo"] != "FABRICA":

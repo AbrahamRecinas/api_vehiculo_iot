@@ -3,8 +3,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from core.config import settings
+from core.exceptions import CodedHTTPException
 from routers import (
     api_auditoria,
     api_auth,
@@ -50,6 +52,17 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(CodedHTTPException)
+async def coded_http_exception_handler(_request, exc: CodedHTTPException):
+    headers = dict(exc.headers or {})
+    headers["X-Error-Code"] = exc.code
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code, **exc.extra},
+        headers=headers,
+    )
 
 app.include_router(api_health.router)
 app.include_router(api_auth.router)

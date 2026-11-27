@@ -6,6 +6,7 @@ from starlette.concurrency import run_in_threadpool
 
 from core.config import settings
 from core.deps import get_current_user, require_roles
+from core.exceptions import CodedHTTPException
 from core.rate_limit import get_client_ip, rate_limiter
 from database import get_db_connection
 from routers.ws_rutas import cancelar_demo_si_activa
@@ -306,11 +307,18 @@ def crear_vehiculo(
     modelo_texto = req.modelo
     if req.id_modelo is not None:
         m = db_services.query_one(
-            "SELECT id_modelo, nombre_comercial FROM modelos WHERE id_modelo = %s LIMIT 1",
+            "SELECT id_modelo, nombre_comercial, activo FROM modelos WHERE id_modelo = %s LIMIT 1",
             (req.id_modelo,),
         )
         if not m:
             raise HTTPException(status_code=400, detail="El modelo indicado no existe.")
+        if not bool(m["activo"]):
+            raise CodedHTTPException(
+                400,
+                "No se puede crear una unidad sobre un modelo inactivo.",
+                code="MODELO_INACTIVO",
+                extra={"id_modelo": req.id_modelo},
+            )
         if not modelo_texto:
             modelo_texto = m["nombre_comercial"]
 
@@ -417,16 +425,23 @@ def _actualizar_vehiculo_db_sync(
     id_vehiculo: int,
     req: VehiculoUpdate,
 ) -> dict:
-    authz_service.get_vehiculo_or_404(id_vehiculo)
+    actual = authz_service.get_vehiculo_or_404(id_vehiculo)
 
     modelo_texto = req.modelo
     if req.id_modelo is not None:
         m = db_services.query_one(
-            "SELECT id_modelo, nombre_comercial FROM modelos WHERE id_modelo = %s LIMIT 1",
+            "SELECT id_modelo, nombre_comercial, activo FROM modelos WHERE id_modelo = %s LIMIT 1",
             (req.id_modelo,),
         )
         if not m:
             raise HTTPException(status_code=400, detail="El modelo indicado no existe.")
+        if not bool(m["activo"]) and req.id_modelo != actual.get("id_modelo"):
+            raise CodedHTTPException(
+                400,
+                "No se puede asignar una unidad a un modelo inactivo.",
+                code="MODELO_INACTIVO",
+                extra={"id_modelo": req.id_modelo},
+            )
         if not modelo_texto:
             modelo_texto = m["nombre_comercial"]
 
@@ -481,6 +496,7 @@ async def actualizar_vehiculo(
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
     sesion_cancelada = False
+    unidad_desactivada = (not req.activo) or req.estado_comercial == "INACTIVO"
     if req.estado_comercial != "EXHIBICION" or not req.activo:
         sesion_cancelada = await invitado_service.cerrar_sesion_activa_por_vehiculo(
             id_vehiculo,
@@ -490,6 +506,20 @@ async def actualizar_vehiculo(
         )
 
     actualizado = await run_in_threadpool(_actualizar_vehiculo_db_sync, id_vehiculo, req)
+
+    if unidad_desactivada:
+        await cancelar_demo_si_activa(id_vehiculo)
+        await invitado_service.emitir_detener_hardware(
+            id_vehiculo,
+            motivo="UNIDAD_DESACTIVADA",
+            registrar_historial=False,
+        )
+        await manager.close_matching_browsers(
+            id_vehiculo=id_vehiculo,
+            code=4410,
+            error_code="UNIDAD_INACTIVA",
+            reason="Unidad desactivada por administración.",
+        )
 
     await run_in_threadpool(
         registrar_auditoria,
@@ -515,20 +545,39 @@ async def actualizar_vehiculo(
 
 
 @router.post("/{id_vehiculo}/eliminar")
-def eliminar_vehiculo(
+async def eliminar_vehiculo(
     id_vehiculo: int,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
-    authz_service.get_vehiculo_or_404(id_vehiculo)
+    await run_in_threadpool(authz_service.get_vehiculo_or_404, id_vehiculo)
+    await invitado_service.cerrar_sesion_activa_por_vehiculo(
+        id_vehiculo,
+        actor_id=current_user.id_usuario,
+        actor_rol="ADMIN",
+        motivo="ADMIN_BAJA_VEHICULO",
+    )
+    await cancelar_demo_si_activa(id_vehiculo)
+    await invitado_service.emitir_detener_hardware(
+        id_vehiculo,
+        motivo="UNIDAD_DADA_DE_BAJA",
+        registrar_historial=False,
+    )
+    await manager.close_matching_browsers(
+        id_vehiculo=id_vehiculo,
+        code=4410,
+        error_code="UNIDAD_INACTIVA",
+        reason="Unidad dada de baja por administración.",
+    )
     try:
-        fila = db_services.ejecutar_sp_escritura_fila("sp_eliminar_vehiculo", (id_vehiculo,))
+        fila = await run_in_threadpool(db_services.ejecutar_sp_escritura_fila, "sp_eliminar_vehiculo", (id_vehiculo,))
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
     modo_baja = fila.get("modo_baja", "BAJA_LOGICA") if fila else "BAJA_LOGICA"
     mensaje = fila.get("mensaje", "Vehículo procesado.") if fila else "Vehículo procesado."
 
-    registrar_auditoria(
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ELIMINAR_VEHICULO",
@@ -601,6 +650,34 @@ async def asignar_propietario_vehiculo(
             motivo="ADMIN_ASIGNO_PROPIETARIO",
         )
 
+    nuevo_prop_id = actualizado.get("id_propietario")
+    closed_users = await manager.close_matching_browsers(
+        id_vehiculo=id_vehiculo,
+        roles={"USUARIO"},
+        exclude_user_id=int(nuevo_prop_id) if nuevo_prop_id is not None else None,
+        code=4403,
+        error_code="PROPIETARIO_CAMBIADO",
+        reason="La unidad cambió de propietario.",
+    )
+    closed_admins = (
+        await manager.close_matching_browsers(
+            id_vehiculo=id_vehiculo,
+            roles={"ADMIN"},
+            code=4403,
+            error_code="PROPIETARIO_CAMBIADO",
+            reason="Unidad asignada a propietario — requiere autorización de soporte.",
+        )
+        if nuevo_prop_id is not None
+        else []
+    )
+    if closed_users or closed_admins:
+        await cancelar_demo_si_activa(id_vehiculo)
+        await invitado_service.emitir_detener_hardware(
+            id_vehiculo,
+            motivo="CAMBIO_PROPIETARIO",
+            registrar_historial=False,
+        )
+
     return {
         "mensaje": "Asignación de propietario realizada correctamente.",
         "id_vehiculo": id_vehiculo,
@@ -653,6 +730,13 @@ async def cambiar_modo_exhibicion_tienda(
             actor_id=current_user.id_usuario,
             actor_rol="USUARIO",
             motivo=req.motivo or "TIENDA_DESACTIVO_EXHIBICION",
+        )
+        await manager.close_matching_browsers(
+            id_vehiculo=id_vehiculo,
+            roles={"INVITADO"},
+            code=4403,
+            error_code="EXHIBICION_DESHABILITADA",
+            reason="Modo exhibición desactivado por el propietario.",
         )
 
     _, affected = await run_in_threadpool(
@@ -774,18 +858,22 @@ def obtener_comandos(
 
 
 @router.post("/{id_vehiculo}/comandos", status_code=201)
-def crear_comando(
+async def crear_comando(
     id_vehiculo: int,
     req: ComandoBase,
     current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
 ):
-    authz_service.assert_vehicle_read_access(
-        current_user, id_vehiculo, accion="CREAR_COMANDO"
+    await run_in_threadpool(
+        authz_service.assert_vehicle_read_access,
+        current_user,
+        id_vehiculo,
+        accion="CREAR_COMANDO",
     )
 
     if current_user.rol == "USUARIO":
         if req.duracion_ms is None or req.duracion_ms <= 0:
-            registrar_auditoria(
+            await run_in_threadpool(
+                registrar_auditoria,
                 id_actor=current_user.id_usuario,
                 rol_actor=current_user.rol,
                 accion="CREAR_COMANDO_BASE",
@@ -803,19 +891,34 @@ def crear_comando(
                 status_code=422,
                 detail="Debes especificar codigo_fisico para crear un movimiento personalizado temporizado.",
             )
-        codigo_logico = req.codigo if req.codigo is not None else _next_logical_codigo(id_vehiculo)
+        codigo_logico = req.codigo if req.codigo is not None else await run_in_threadpool(_next_logical_codigo, id_vehiculo)
         codigo_fisico = req.codigo_fisico
         permitido_invitado = 1 if req.permitido_invitado else 0
     else:
         if req.codigo is None:
-            codigo_logico = _next_logical_codigo(id_vehiculo)
+            codigo_logico = await run_in_threadpool(_next_logical_codigo, id_vehiculo)
         else:
             codigo_logico = req.codigo
         codigo_fisico = req.codigo_fisico if req.codigo_fisico is not None else codigo_logico
         permitido_invitado = 1 if req.permitido_invitado else 0
 
+    if req.duracion_ms is not None and req.duracion_ms > 0 and codigo_fisico != settings.DETENER_CODIGO_FISICO:
+        base_cmd = await run_in_threadpool(
+            db_services.query_one,
+            "SELECT id_comando, nombre, activo FROM comandos WHERE id_vehiculo = %s AND codigo_fisico = %s AND duracion_ms IS NULL LIMIT 1",
+            (id_vehiculo, codigo_fisico),
+        )
+        if base_cmd and not bool(base_cmd["activo"]):
+            raise CodedHTTPException(
+                400,
+                f"No puedes crear un movimiento temporizado sobre '{base_cmd['nombre']}' porque está deshabilitado.",
+                code="COMANDO_INACTIVO",
+                extra={"codigo_fisico": codigo_fisico, "comando": base_cmd["nombre"]},
+            )
+
     try:
-        nuevo_id = db_services.ejecutar_sp_escritura(
+        nuevo_id = await run_in_threadpool(
+            db_services.ejecutar_sp_escritura,
             "sp_crear_comando_v2",
             (
                 id_vehiculo,
@@ -830,7 +933,18 @@ def crear_comando(
     except Exception as exc:
         raise db_services.translate_mysql_error(exc, sqlstate_45000_status=400)
 
-    registrar_auditoria(
+    comandos_actuales = await run_in_threadpool(
+        db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (id_vehiculo,)
+    )
+    await manager.broadcast_comandos_actualizados(
+        id_vehiculo,
+        comandos_actuales,
+        detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
+        motivo="COMANDO_CREADO",
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="CREAR_COMANDO",
@@ -854,20 +968,24 @@ def crear_comando(
 
 
 @router.post("/comandos/{id_comando}/actualizar")
-def actualizar_comando(
+async def actualizar_comando(
     id_comando: int,
     req: ComandoUpdate,
     current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
 ):
-    existente = authz_service.get_comando_or_404(id_comando)
+    existente = await run_in_threadpool(authz_service.get_comando_or_404, id_comando)
     id_vehiculo = int(existente["id_vehiculo"])
-    authz_service.assert_vehicle_read_access(
-        current_user, id_vehiculo, accion="ACTUALIZAR_COMANDO"
+    await run_in_threadpool(
+        authz_service.assert_vehicle_read_access,
+        current_user,
+        id_vehiculo,
+        accion="ACTUALIZAR_COMANDO",
     )
 
     if current_user.rol == "USUARIO":
         if existente.get("duracion_ms") is None:
-            registrar_auditoria(
+            await run_in_threadpool(
+                registrar_auditoria,
                 id_actor=current_user.id_usuario,
                 rol_actor=current_user.rol,
                 accion="ACTUALIZAR_COMANDO_BASE",
@@ -893,8 +1011,36 @@ def actualizar_comando(
         codigo_fisico = req.codigo_fisico if req.codigo_fisico is not None else int(existente["codigo_fisico"])
         permitido_invitado = 1 if req.permitido_invitado else 0
 
+    if authz_service.is_detener_base_command(existente):
+        if (
+            (not req.activo)
+            or codigo_fisico != settings.DETENER_CODIGO_FISICO
+            or (req.duracion_ms is not None and req.duracion_ms > 0)
+        ):
+            raise CodedHTTPException(
+                400,
+                "El paro de emergencia (DETENER, código 12) no puede desactivarse por seguridad.",
+                code="DETENER_PROTEGIDO",
+                extra={"id_comando": id_comando},
+            )
+
+    if req.activo and req.duracion_ms is not None and req.duracion_ms > 0 and codigo_fisico != settings.DETENER_CODIGO_FISICO:
+        base_cmd = await run_in_threadpool(
+            db_services.query_one,
+            "SELECT id_comando, nombre, activo FROM comandos WHERE id_vehiculo = %s AND codigo_fisico = %s AND duracion_ms IS NULL LIMIT 1",
+            (id_vehiculo, codigo_fisico),
+        )
+        if base_cmd and not bool(base_cmd["activo"]):
+            raise CodedHTTPException(
+                400,
+                f"No puedes activar un movimiento temporizado mientras '{base_cmd['nombre']}' esté deshabilitado.",
+                code="COMANDO_INACTIVO",
+                extra={"codigo_fisico": codigo_fisico, "comando": base_cmd["nombre"]},
+            )
+
     try:
-        db_services.ejecutar_sp_escritura(
+        await run_in_threadpool(
+            db_services.ejecutar_sp_escritura,
             "sp_actualizar_comando_v2",
             (
                 id_comando,
@@ -910,7 +1056,43 @@ def actualizar_comando(
     except Exception as exc:
         raise db_services.translate_mysql_error(exc, sqlstate_45000_status=400)
 
-    registrar_auditoria(
+    if not req.activo:
+        estado_actual = await run_in_threadpool(
+            db_services.query_one,
+            """
+            SELECT e.id_comando, c.codigo_fisico
+              FROM estado_vehiculo e
+              JOIN comandos c ON c.id_comando = e.id_comando
+             WHERE e.id_vehiculo = %s
+             LIMIT 1
+            """,
+            (id_vehiculo,),
+        )
+        debe_frenar = False
+        if estado_actual:
+            if int(estado_actual["id_comando"]) == id_comando:
+                debe_frenar = True
+            elif existente.get("duracion_ms") is None and int(estado_actual.get("codigo_fisico") or 0) == codigo_fisico:
+                debe_frenar = True
+        if debe_frenar:
+            await invitado_service.emitir_detener_hardware(
+                id_vehiculo,
+                motivo="COMANDO_DESHABILITADO",
+                registrar_historial=False,
+            )
+
+    comandos_actuales = await run_in_threadpool(
+        db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (id_vehiculo,)
+    )
+    await manager.broadcast_comandos_actualizados(
+        id_vehiculo,
+        comandos_actuales,
+        detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
+        motivo="COMANDO_ACTUALIZADO",
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ACTUALIZAR_COMANDO",
@@ -928,18 +1110,30 @@ def actualizar_comando(
 
 
 @router.post("/comandos/{id_comando}/eliminar")
-def eliminar_comando(
+async def eliminar_comando(
     id_comando: int,
     current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
 ):
-    existente = authz_service.get_comando_or_404(id_comando)
+    existente = await run_in_threadpool(authz_service.get_comando_or_404, id_comando)
     id_vehiculo = int(existente["id_vehiculo"])
-    authz_service.assert_vehicle_read_access(
-        current_user, id_vehiculo, accion="ELIMINAR_COMANDO"
+    await run_in_threadpool(
+        authz_service.assert_vehicle_read_access,
+        current_user,
+        id_vehiculo,
+        accion="ELIMINAR_COMANDO",
     )
 
+    if authz_service.is_detener_base_command(existente):
+        raise CodedHTTPException(
+            400,
+            "El paro de emergencia (DETENER, código 12) no puede eliminarse por seguridad.",
+            code="DETENER_PROTEGIDO",
+            extra={"id_comando": id_comando},
+        )
+
     if current_user.rol == "USUARIO" and existente.get("duracion_ms") is None:
-        registrar_auditoria(
+        await run_in_threadpool(
+            registrar_auditoria,
             id_actor=current_user.id_usuario,
             rol_actor=current_user.rol,
             accion="ELIMINAR_COMANDO_BASE",
@@ -954,11 +1148,22 @@ def eliminar_comando(
         )
 
     try:
-        db_services.ejecutar_sp_escritura("sp_eliminar_comando", (id_comando,))
+        await run_in_threadpool(db_services.ejecutar_sp_escritura, "sp_eliminar_comando", (id_comando,))
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    registrar_auditoria(
+    comandos_actuales = await run_in_threadpool(
+        db_services.ejecutar_sp_lectura, "sp_obtener_comandos_vehiculo", (id_vehiculo,)
+    )
+    await manager.broadcast_comandos_actualizados(
+        id_vehiculo,
+        comandos_actuales,
+        detener_codigo_fisico=settings.DETENER_CODIGO_FISICO,
+        motivo="COMANDO_ELIMINADO",
+    )
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ELIMINAR_COMANDO",
@@ -1010,8 +1215,11 @@ def obtener_demos(
         return [
             d
             for d in todas
-            if d["tipo"] == "FABRICA"
-            or (d["tipo"] == "PRIVADA" and int(d.get("id_propietario") or 0) == current_user.id_usuario)
+            if bool(d.get("activo"))
+            and (
+                d["tipo"] == "FABRICA"
+                or (d["tipo"] == "PRIVADA" and int(d.get("id_propietario") or 0) == current_user.id_usuario)
+            )
         ]
 
     # ADMIN: en unidades con propietario (VENDIDO o EXHIBICION de tienda), no listar demos PRIVADA salvo soporte vigente
@@ -1026,18 +1234,22 @@ def obtener_demos(
 
 
 @router.post("/{id_vehiculo}/demos", status_code=201)
-def crear_demo(
+async def crear_demo(
     id_vehiculo: int,
     req: DemoBase,
     current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
 ):
-    vehiculo = authz_service.assert_vehicle_read_access(
-        current_user, id_vehiculo, accion="CREAR_DEMO"
+    vehiculo = await run_in_threadpool(
+        authz_service.assert_vehicle_read_access,
+        current_user,
+        id_vehiculo,
+        accion="CREAR_DEMO",
     )
 
     if current_user.rol == "ADMIN":
         if req.tipo == "PRIVADA":
-            registrar_auditoria(
+            await run_in_threadpool(
+                registrar_auditoria,
                 id_actor=current_user.id_usuario,
                 rol_actor=current_user.rol,
                 accion="CREAR_DEMO_PRIVADA",
@@ -1052,12 +1264,14 @@ def crear_demo(
             )
         id_modelo = req.id_modelo if req.id_modelo is not None else vehiculo.get("id_modelo")
         try:
-            nuevo_id = db_services.ejecutar_sp_escritura(
+            nuevo_id = await run_in_threadpool(
+                db_services.ejecutar_sp_escritura,
                 "sp_crear_demo",
                 (id_vehiculo, req.nombre.strip(), req.descripcion),
             )
             if id_modelo is not None:
-                db_services.execute_write(
+                await run_in_threadpool(
+                    db_services.execute_write,
                     "UPDATE demos SET id_modelo = %s WHERE id_demo = %s",
                     (id_modelo, int(nuevo_id)),
                 )
@@ -1066,7 +1280,8 @@ def crear_demo(
         tipo_final = "FABRICA"
     else:
         if req.tipo == "FABRICA":
-            registrar_auditoria(
+            await run_in_threadpool(
+                registrar_auditoria,
                 id_actor=current_user.id_usuario,
                 rol_actor=current_user.rol,
                 accion="CREAR_DEMO_FABRICA",
@@ -1080,7 +1295,8 @@ def crear_demo(
                 detail="Solo puedes crear demos de tipo PRIVADA en tus unidades.",
             )
         try:
-            nuevo_id, _ = db_services.execute_write(
+            nuevo_id, _ = await run_in_threadpool(
+                db_services.execute_write,
                 """
                 INSERT INTO demos (id_vehiculo, nombre, descripcion, activo, tipo, id_propietario, id_modelo)
                 VALUES (%s, %s, %s, 1, 'PRIVADA', %s, %s)
@@ -1097,7 +1313,9 @@ def crear_demo(
             raise db_services.translate_mysql_error(exc)
         tipo_final = "PRIVADA"
 
-    registrar_auditoria(
+    await manager.broadcast_demos_actualizadas(id_vehiculo, motivo="DEMO_CREADA")
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="CREAR_DEMO",
@@ -1110,23 +1328,38 @@ def crear_demo(
 
 
 @router.post("/demos/{id_demo}/actualizar")
-def actualizar_demo(
+async def actualizar_demo(
     id_demo: int,
     req: DemoUpdate,
     current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
 ):
-    demo, _ = authz_service.assert_demo_write_access(
-        current_user, id_demo, accion="ACTUALIZAR_DEMO"
+    demo, _ = await run_in_threadpool(
+        authz_service.assert_demo_write_access,
+        current_user,
+        id_demo,
+        accion="ACTUALIZAR_DEMO",
     )
     try:
-        db_services.ejecutar_sp_escritura(
+        await run_in_threadpool(
+            db_services.ejecutar_sp_escritura,
             "sp_actualizar_demo",
             (id_demo, req.nombre.strip(), req.descripcion, 1 if req.activo else 0),
         )
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    registrar_auditoria(
+    id_vehiculo = int(demo["id_vehiculo"])
+    if not req.activo:
+        if await cancelar_demo_si_activa(id_vehiculo):
+            await invitado_service.emitir_detener_hardware(
+                id_vehiculo,
+                motivo="DEMO_DESACTIVADA",
+                registrar_historial=False,
+            )
+    await manager.broadcast_demos_actualizadas(id_vehiculo, motivo="DEMO_ACTUALIZADA")
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ACTUALIZAR_DEMO",
@@ -1139,19 +1372,32 @@ def actualizar_demo(
 
 
 @router.post("/demos/{id_demo}/eliminar")
-def eliminar_demo(
+async def eliminar_demo(
     id_demo: int,
     current_user: CurrentUser = Depends(require_roles("ADMIN", "USUARIO")),
 ):
-    demo, _ = authz_service.assert_demo_write_access(
-        current_user, id_demo, accion="ELIMINAR_DEMO"
+    demo, _ = await run_in_threadpool(
+        authz_service.assert_demo_write_access,
+        current_user,
+        id_demo,
+        accion="ELIMINAR_DEMO",
     )
+    id_vehiculo = int(demo["id_vehiculo"])
     try:
-        db_services.ejecutar_sp_escritura("sp_eliminar_demo", (id_demo,))
+        await run_in_threadpool(db_services.ejecutar_sp_escritura, "sp_eliminar_demo", (id_demo,))
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
-    registrar_auditoria(
+    if await cancelar_demo_si_activa(id_vehiculo):
+        await invitado_service.emitir_detener_hardware(
+            id_vehiculo,
+            motivo="DEMO_ELIMINADA",
+            registrar_historial=False,
+        )
+    await manager.broadcast_demos_actualizadas(id_vehiculo, motivo="DEMO_ELIMINADA")
+
+    await run_in_threadpool(
+        registrar_auditoria,
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
         accion="ELIMINAR_DEMO",

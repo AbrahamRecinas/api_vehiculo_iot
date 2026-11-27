@@ -1,5 +1,6 @@
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from datetime import datetime
+from typing import Dict, List, Optional, Set
 import json
 
 from fastapi import WebSocket
@@ -83,9 +84,128 @@ class ConnectionManager:
             if c.id_sesion_invitado == id_sesion_invitado:
                 self.disconnect_browser(c.websocket, id_vehiculo)
                 try:
-                    await c.websocket.close(code=code, reason=reason)
+                    await c.websocket.close(code=code, reason=reason[:120])
                 except Exception:
                     pass
+
+    async def close_matching_browsers(
+        self,
+        *,
+        id_vehiculo: Optional[int] = None,
+        id_usuario: Optional[int] = None,
+        roles: Optional[Set[str]] = None,
+        exclude_user_id: Optional[int] = None,
+        code: int = 4403,
+        error_code: Optional[str] = None,
+        reason: str = "Acceso revocado",
+    ) -> List[int]:
+        """Desconecta en vivo navegadores que perdieron permisos y devuelve los id_vehiculo afectados."""
+        target_vids = (
+            [id_vehiculo] if id_vehiculo is not None else list(self.browser_connections.keys())
+        )
+        affected: List[int] = []
+        now_iso = datetime.now().isoformat()
+
+        for vid in target_vids:
+            for c in list(self.browser_connections.get(vid, [])):
+                if id_usuario is not None and c.id_usuario != id_usuario:
+                    continue
+                if roles is not None and c.rol not in roles:
+                    continue
+                if exclude_user_id is not None and c.id_usuario == exclude_user_id:
+                    continue
+
+                self.disconnect_browser(c.websocket, vid)
+                if vid not in affected:
+                    affected.append(vid)
+                try:
+                    await c.websocket.send_text(
+                        json.dumps(
+                            {
+                                "evento": "ACCESO_REVOCADO",
+                                "code": code,
+                                "error_code": error_code or str(code),
+                                "motivo": reason,
+                                "id_vehiculo": vid,
+                                "timestamp": now_iso,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                except Exception:
+                    pass
+                try:
+                    await c.websocket.close(code=code, reason=reason[:120])
+                except Exception:
+                    pass
+
+        return affected
+
+    async def broadcast_comandos_actualizados(
+        self,
+        id_vehiculo: int,
+        comandos: List[dict],
+        *,
+        detener_codigo_fisico: int = 12,
+        motivo: str = "",
+    ) -> None:
+        """Envía a los operadores conectados la lista actualizada de comandos (filtrada para INVITADO)."""
+        conns = list(self.browser_connections.get(id_vehiculo, []))
+        if not conns:
+            return
+
+        now_iso = datetime.now().isoformat()
+        full_payload = json.dumps(
+            {
+                "evento": "COMANDOS_ACTUALIZADOS",
+                "id_vehiculo": id_vehiculo,
+                "comandos": comandos,
+                "motivo": motivo,
+                "timestamp": now_iso,
+            },
+            default=str,
+            ensure_ascii=False,
+        )
+        guest_cmds = [
+            c
+            for c in comandos
+            if bool(c.get("permitido_invitado"))
+            or int(c.get("codigo_fisico") or c.get("codigo") or 0) == detener_codigo_fisico
+        ]
+        guest_payload = json.dumps(
+            {
+                "evento": "COMANDOS_ACTUALIZADOS",
+                "id_vehiculo": id_vehiculo,
+                "comandos": guest_cmds,
+                "motivo": motivo,
+                "timestamp": now_iso,
+            },
+            default=str,
+            ensure_ascii=False,
+        )
+
+        dead_browsers: List[WebSocket] = []
+        for client in conns:
+            msg = guest_payload if client.rol == "INVITADO" else full_payload
+            try:
+                await client.websocket.send_text(msg)
+            except Exception:
+                dead_browsers.append(client.websocket)
+        for ws in dead_browsers:
+            self.disconnect_browser(ws, id_vehiculo)
+
+    async def broadcast_demos_actualizadas(self, id_vehiculo: int, *, motivo: str = "") -> None:
+        await self.broadcast_to_vehiculo(
+            id_vehiculo,
+            {
+                "evento": "DEMOS_ACTUALIZADAS",
+                "id_vehiculo": id_vehiculo,
+                "motivo": motivo,
+                "timestamp": datetime.now().isoformat(),
+            },
+            include_devices=False,
+            include_browsers=True,
+        )
 
     # ------------------------------------------------------------------
     # Dispositivos físicos ESP8266 (/ws/dispositivo/{id_vehiculo})

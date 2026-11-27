@@ -6,7 +6,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
+from core.config import settings
 from core.deps import get_current_user
+from core.exceptions import CodedHTTPException
 from core.security import verify_device_ws_token
 from schemas.demos import DemoRequest
 from services import auth_service, authz_service, db_services, invitado_service
@@ -27,6 +29,161 @@ async def cancelar_demo_si_activa(id_vehiculo: int) -> bool:
         tarea.cancel()
         return True
     return False
+
+
+def _execute_ws_browser_command_sync(
+    current_user: CurrentUser,
+    id_vehiculo: int,
+    data: dict,
+    *,
+    conectado: bool,
+) -> dict:
+    user_row = db_services.query_one(
+        "SELECT activo, rol, token_version FROM usuarios WHERE id_usuario = %s LIMIT 1",
+        (current_user.id_usuario,),
+    )
+    if (
+        not user_row
+        or not bool(user_row["activo"])
+        or str(user_row["rol"]) != current_user.rol
+        or int(user_row["token_version"]) != current_user.token_version
+    ):
+        return {"__revoke__": "Tu cuenta fue desactivada o tus permisos cambiaron."}
+
+    raw_cmd_id = data.get("id_comando")
+    id_comando_target: Optional[int] = int(raw_cmd_id) if raw_cmd_id is not None else None
+    if id_comando_target is None:
+        raw_cf = data.get("codigo_fisico") if data.get("codigo_fisico") is not None else data.get("codigo")
+        if raw_cf is None:
+            raise HTTPException(status_code=400, detail="Comando WebSocket sin id_comando ni codigo_fisico.")
+        cmd_match = db_services.query_one(
+            """
+            SELECT id_comando
+              FROM comandos
+             WHERE id_vehiculo = %s
+               AND codigo_fisico = %s
+             ORDER BY (duracion_ms IS NULL) DESC, activo DESC, id_comando ASC
+             LIMIT 1
+            """,
+            (id_vehiculo, int(raw_cf)),
+        )
+        if not cmd_match:
+            raise HTTPException(status_code=404, detail="Comando no encontrado.")
+        id_comando_target = int(cmd_match["id_comando"])
+
+    vehiculo, comando = authz_service.assert_command_execution_allowed(
+        current_user,
+        id_vehiculo,
+        id_comando_target,
+    )
+    codigo_fisico = int(comando["codigo_fisico"])
+    codigo_logico = int(comando["codigo"])
+    duracion_ms = int(comando["duracion_ms"]) if comando["duracion_ms"] is not None else 0
+    origen = "INVITADO" if current_user.rol == "INVITADO" else "API_POST"
+
+    id_historial = db_services.procesar_movimiento_individual(
+        id_vehiculo,
+        int(comando["id_comando"]),
+        conectado=conectado,
+        origen=origen,
+    )
+
+    es_emergencia = bool(data.get("es_emergencia"))
+    accion_audit = None
+    if codigo_fisico == settings.DETENER_CODIGO_FISICO and es_emergencia:
+        accion_audit = "PARO_EMERGENCIA_DETENER"
+    elif current_user.rol == "INVITADO":
+        accion_audit = (
+            "DETENER_VEHICULO"
+            if codigo_fisico == settings.DETENER_CODIGO_FISICO
+            else "EJECUTAR_COMANDO"
+        )
+    if accion_audit:
+        detalle_mov = {
+            "id_vehiculo": id_vehiculo,
+            "vehiculo": vehiculo.get("nombre"),
+            "id_comando": int(comando["id_comando"]),
+            "comando": comando["nombre"],
+            "codigo_fisico": codigo_fisico,
+            "duracion_ms": duracion_ms,
+            "canal": "WSS",
+        }
+        if current_user.rol == "INVITADO":
+            detalle_mov["id_sesion"] = current_user.id_sesion_invitado
+            detalle_mov["identificador"] = current_user.identificador_invitado
+        registrar_auditoria(
+            id_actor=current_user.id_usuario,
+            rol_actor=current_user.rol,
+            accion=accion_audit,
+            recurso_tipo="VEHICULO",
+            recurso_id=id_vehiculo,
+            resultado="EXITO",
+            detalle=detalle_mov,
+        )
+
+    return {
+        "codigo_fisico": codigo_fisico,
+        "evento": {
+            "tipo": "MOVIMIENTO_INDIVIDUAL",
+            "evento": "MOVIMIENTO_INDIVIDUAL",
+            "id_historial": id_historial or None,
+            "id_vehiculo": id_vehiculo,
+            "id_comando": int(comando["id_comando"]),
+            "codigo": codigo_fisico,
+            "codigo_fisico": codigo_fisico,
+            "codigo_logico": codigo_logico,
+            "comando": comando["nombre"],
+            "duracion_ms": duracion_ms,
+            "origen": origen,
+            "timestamp": datetime.now().isoformat(),
+        },
+    }
+
+
+def _check_demo_step_runtime_state(
+    id_vehiculo: int,
+    id_demo: int,
+    id_demo_movimiento: int,
+    id_comando: int,
+) -> tuple[bool, str, str, str]:
+    vehiculo = db_services.query_one(
+        "SELECT activo, estado_comercial FROM vehiculos WHERE id_vehiculo = %s LIMIT 1",
+        (id_vehiculo,),
+    )
+    if not vehiculo or not bool(vehiculo["activo"]) or vehiculo.get("estado_comercial") == "INACTIVO":
+        return False, "UNIDAD_INACTIVA", "", "La unidad fue desactivada y la rutina se detuvo."
+
+    demo = db_services.query_one(
+        "SELECT activo FROM demos WHERE id_demo = %s LIMIT 1",
+        (id_demo,),
+    )
+    if not demo or not bool(demo["activo"]):
+        return False, "DEMO_INACTIVA", "", "La rutina fue desactivada y se detuvo por seguridad."
+
+    paso = db_services.query_one(
+        "SELECT id_demo_movimiento FROM demo_movimientos WHERE id_demo_movimiento = %s LIMIT 1",
+        (id_demo_movimiento,),
+    )
+    if not paso:
+        return False, "DEMO_MODIFICADA", "", "La secuencia de la rutina fue modificada y se detuvo."
+
+    comando = db_services.query_one(
+        "SELECT id_comando, nombre, codigo, codigo_fisico, duracion_ms, activo FROM comandos WHERE id_comando = %s LIMIT 1",
+        (id_comando,),
+    )
+    if not comando:
+        return False, "COMANDO_INACTIVO", "", "Un movimiento de la rutina fue eliminado y se detuvo."
+
+    try:
+        authz_service.assert_command_and_base_active(
+            comando,
+            id_vehiculo,
+            detail_override=f"La demo se detuvo porque '{comando['nombre']}' fue deshabilitado.",
+        )
+    except CodedHTTPException as exc:
+        return False, exc.code, str(comando.get("nombre") or ""), str(exc.detail)
+
+    return True, "", "", ""
 
 
 # ==============================================================================
@@ -120,7 +277,91 @@ async def websocket_endpoint(
         await websocket.send_text(json.dumps(mensaje_inicial, default=str, ensure_ascii=False))
 
         while True:
-            await websocket.receive_text()
+            raw_msg = await websocket.receive_text()
+            txt = raw_msg.strip()
+            if not txt:
+                continue
+            if txt.upper() == "PING":
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "evento": "PONG",
+                            "id_vehiculo": id_vehiculo,
+                            "timestamp": datetime.now().isoformat(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                continue
+
+            try:
+                data = json.loads(txt)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            if str(data.get("evento", "")).upper() == "PING":
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "evento": "PONG",
+                            "id_vehiculo": id_vehiculo,
+                            "timestamp": datetime.now().isoformat(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                continue
+
+            if "id_comando" in data or "codigo_fisico" in data or "codigo" in data:
+                try:
+                    res = await run_in_threadpool(
+                        _execute_ws_browser_command_sync,
+                        current_user,
+                        id_vehiculo,
+                        data,
+                        conectado=manager.is_device_connected(id_vehiculo),
+                    )
+                except HTTPException as exc:
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "evento": "ERROR_COMANDO",
+                                "code": getattr(exc, "code", "ACCESO_DENEGADO"),
+                                "detail": str(exc.detail),
+                                "id_vehiculo": id_vehiculo,
+                                "id_comando": data.get("id_comando"),
+                                "timestamp": datetime.now().isoformat(),
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    continue
+
+                if "__revoke__" in res:
+                    reason = str(res["__revoke__"])
+                    try:
+                        await websocket.send_text(
+                            json.dumps(
+                                {
+                                    "evento": "ACCESO_REVOCADO",
+                                    "code": 4403,
+                                    "motivo": reason,
+                                    "id_vehiculo": id_vehiculo,
+                                    "timestamp": datetime.now().isoformat(),
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                    except Exception:
+                        pass
+                    await websocket.close(code=4403, reason=reason[:120])
+                    break
+
+                if res["codigo_fisico"] == settings.DETENER_CODIGO_FISICO:
+                    await cancelar_demo_si_activa(id_vehiculo)
+                await manager.broadcast_to_vehiculo(id_vehiculo, res["evento"])
     except WebSocketDisconnect:
         pass
     finally:
@@ -368,8 +609,52 @@ async def ejecutar_secuencia_demo(id_vehiculo: int, id_demo: int, movimientos: l
             },
         )
 
+        pasos_despachados = 0
         for mov in movimientos:
             id_cmd = int(mov["id_comando"])
+            id_demo_mov = int(mov["id_demo_movimiento"])
+            ok_paso, stop_code, stop_cmd_name, stop_detail = await run_in_threadpool(
+                _check_demo_step_runtime_state,
+                id_vehiculo,
+                id_demo,
+                id_demo_mov,
+                id_cmd,
+            )
+            if not ok_paso:
+                if pasos_despachados > 0:
+                    await invitado_service.emitir_detener_hardware(
+                        id_vehiculo,
+                        motivo="DEMO_INTERRUMPIDA_ESTADO_INACTIVO",
+                        registrar_historial=False,
+                    )
+                await manager.broadcast_to_vehiculo(
+                    id_vehiculo,
+                    {
+                        "evento": "DEMO_INTERRUMPIDA",
+                        "code": stop_code,
+                        "id_vehiculo": id_vehiculo,
+                        "id_demo": id_demo,
+                        "comando": stop_cmd_name or None,
+                        "detail": stop_detail,
+                        "timestamp": datetime.now().isoformat(),
+                    },
+                    include_devices=False,
+                    include_browsers=True,
+                )
+                await manager.broadcast_to_vehiculo(
+                    id_vehiculo,
+                    {
+                        "evento": "FIN_DEMO",
+                        "id_vehiculo": id_vehiculo,
+                        "id_demo": id_demo,
+                        "interrumpida": True,
+                        "timestamp": datetime.now().isoformat(),
+                    },
+                    include_devices=False,
+                    include_browsers=True,
+                )
+                return
+
             codigo_fisico = int(mov.get("codigo_fisico") or mov.get("codigo") or id_cmd)
             codigo_logico = int(mov.get("codigo") or codigo_fisico)
             duracion_ms = int(mov["duracion_ms"])
@@ -399,6 +684,7 @@ async def ejecutar_secuencia_demo(id_vehiculo: int, id_demo: int, movimientos: l
                     "timestamp": datetime.now().isoformat(),
                 },
             )
+            pasos_despachados += 1
 
             tiempo_espera = (duracion_ms + pausa_ms) / 1000.0
             await asyncio.sleep(tiempo_espera)
