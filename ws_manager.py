@@ -155,11 +155,25 @@ class ConnectionManager:
             return
 
         now_iso = datetime.now().isoformat()
+        inactive_bases = {
+            int(c.get("codigo_fisico") or c.get("codigo") or 0)
+            for c in (comandos or [])
+            if (c.get("duracion_ms") is None or int(c.get("duracion_ms") or 0) == 0)
+            and not bool(c.get("activo"))
+            and int(c.get("codigo_fisico") or c.get("codigo") or 0) != detener_codigo_fisico
+        }
+        annotated_cmds = []
+        for c in comandos or []:
+            cf = int(c.get("codigo_fisico") or c.get("codigo") or 0)
+            item = dict(c)
+            item["base_activa"] = (cf == detener_codigo_fisico) or (cf not in inactive_bases)
+            annotated_cmds.append(item)
+
         full_payload = json.dumps(
             {
                 "evento": "COMANDOS_ACTUALIZADOS",
                 "id_vehiculo": id_vehiculo,
-                "comandos": comandos,
+                "comandos": annotated_cmds,
                 "motivo": motivo,
                 "timestamp": now_iso,
             },
@@ -168,7 +182,7 @@ class ConnectionManager:
         )
         guest_cmds = [
             c
-            for c in comandos
+            for c in annotated_cmds
             if bool(c.get("permitido_invitado"))
             or int(c.get("codigo_fisico") or c.get("codigo") or 0) == detener_codigo_fisico
         ]
