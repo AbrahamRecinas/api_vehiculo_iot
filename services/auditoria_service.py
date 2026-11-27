@@ -140,23 +140,3 @@ class AuditoriaService(BaseService):
 
 auditoria_service = AuditoriaService()
 
-
-def registrar_auditoria(
-    *,
-    id_actor: Optional[int],
-    rol_actor: str,
-    accion: str,
-    recurso_tipo: str,
-    recurso_id: Optional[Any] = None,
-    resultado: str = "EXITO",
-    detalle: Optional[dict[str, Any]] = None,
-) -> None:
-    auditoria_service.registrar(
-        id_actor=id_actor,
-        rol_actor=rol_actor,
-        accion=accion,
-        recurso_tipo=recurso_tipo,
-        recurso_id=recurso_id,
-        resultado=resultado,
-        detalle=detalle,
-    )

@@ -123,17 +123,23 @@ class TestOOPArchitecture(unittest.TestCase):
         self.assertTrue(hasattr(pool_mgr, "_pool"))
         self.assertTrue(hasattr(pool_mgr, "_pool_lock"))
 
-        # Verificar que ningún controlador ni router importa SQL directo ni usa sentencias SQL
+        # Verificar que no existen capas puente redundantes y que ningún controlador ejecuta SQL directo
+        self.assertFalse((API_ROOT / "routers").exists(), "La carpeta puente routers/ debe haberse eliminado")
+        self.assertFalse((API_ROOT / "models").exists(), "La carpeta puente models/ debe haberse eliminado")
+        self.assertFalse(
+            (API_ROOT / "services" / "db_services.py").exists(),
+            "El módulo puente db_services.py debe haberse eliminado",
+        )
+
         sql_pattern = re.compile(r"\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b", re.IGNORECASE)
-        for folder in ("controllers", "routers"):
-            for py_file in (API_ROOT / folder).glob("*.py"):
-                content = py_file.read_text(encoding="utf-8")
-                self.assertNotIn("db_services", content, f"{folder}/{py_file.name} no debe importar db_services")
-                self.assertNotIn("mysql.connector", content, f"{folder}/{py_file.name} no debe importar mysql.connector")
-                self.assertIsNone(
-                    sql_pattern.search(content),
-                    f"Se detectó SQL directo inesperado en {folder}/{py_file.name}",
-                )
+        for py_file in (API_ROOT / "controllers").glob("*.py"):
+            content = py_file.read_text(encoding="utf-8")
+            self.assertNotIn("db_services", content, f"controllers/{py_file.name} no debe importar db_services")
+            self.assertNotIn("mysql.connector", content, f"controllers/{py_file.name} no debe importar mysql.connector")
+            self.assertIsNone(
+                sql_pattern.search(content),
+                f"Se detectó SQL directo inesperado en controllers/{py_file.name}",
+            )
 
     def test_inheritance_hierarchies(self) -> None:
         for repo_cls in (

@@ -648,10 +648,3 @@ class DemoService(BaseService):
 
 demo_service = DemoService()
 
-
-async def cancelar_demo_si_activa(id_vehiculo: int) -> bool:
-    return await demo_service.cancelar_demo_si_activa(id_vehiculo)
-
-
-async def ejecutar_secuencia_demo(id_vehiculo: int, id_demo: int, movimientos: list) -> None:
-    await demo_service.ejecutar_secuencia_demo(id_vehiculo, id_demo, movimientos)

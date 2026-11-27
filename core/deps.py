@@ -2,8 +2,8 @@ from typing import Callable, Optional
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from services.auditoria_service import registrar_auditoria
-from services.auth_service import CurrentUser, validate_token_and_load_user
+from services.auditoria_service import auditoria_service
+from services.auth_service import CurrentUser, auth_service
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -17,7 +17,7 @@ def get_current_user(
             detail="Autenticación requerida (Bearer token).",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return validate_token_and_load_user(credentials.credentials, expected_type="ACCESS")
+    return auth_service.validate_token_and_load_user(credentials.credentials, expected_type="ACCESS")
 
 
 def get_optional_user(
@@ -26,7 +26,7 @@ def get_optional_user(
     if credentials is None or not credentials.credentials:
         return None
     try:
-        return validate_token_and_load_user(credentials.credentials, expected_type="ACCESS")
+        return auth_service.validate_token_and_load_user(credentials.credentials, expected_type="ACCESS")
     except HTTPException:
         return None
 
@@ -36,7 +36,7 @@ def require_roles(*allowed_roles: str) -> Callable[[CurrentUser], CurrentUser]:
 
     def _checker(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
         if user.rol not in allowed:
-            registrar_auditoria(
+            auditoria_service.registrar(
                 id_actor=user.id_usuario,
                 rol_actor=user.rol,
                 accion="ACCESO_ROL_DENEGADO",
