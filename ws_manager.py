@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, List, Optional, Set
 import json
+from typing import Dict, List, Optional, Set
 
 from fastapi import WebSocket
 
@@ -17,11 +17,24 @@ class BrowserConnection:
 
 
 class ConnectionManager:
-    """Gestiona por separado clientes WebSocket de navegador y dispositivos físicos (ESP8266)."""
+    """
+    Gestiona por separado los canales WebSocket de navegadores (`_operadores`)
+    y dispositivos físicos ESP8266 (`_dispositivos`), encapsulando el estado en memoria.
+    """
 
-    def __init__(self):
-        self.browser_connections: Dict[int, List[BrowserConnection]] = {}
-        self.device_connections: Dict[int, List[WebSocket]] = {}
+    def __init__(self) -> None:
+        self._operadores: Dict[int, List[BrowserConnection]] = {}
+        self._dispositivos: Dict[int, List[WebSocket]] = {}
+
+    @property
+    def browser_connections(self) -> Dict[int, List[BrowserConnection]]:
+        """Acceso controlado retrocompatible al mapa de conexiones de navegadores."""
+        return self._operadores
+
+    @property
+    def device_connections(self) -> Dict[int, List[WebSocket]]:
+        """Acceso controlado retrocompatible al mapa de dispositivos ESP8266 conectados."""
+        return self._dispositivos
 
     # ------------------------------------------------------------------
     # Navegadores (/ws/vehiculo/{id_vehiculo})
@@ -45,11 +58,11 @@ class ConnectionManager:
             id_sesion_invitado=id_sesion_invitado,
             identificador_invitado=identificador_invitado,
         )
-        self.browser_connections.setdefault(id_vehiculo, []).append(client)
+        self._operadores.setdefault(id_vehiculo, []).append(client)
         return client
 
     def disconnect_browser(self, websocket: WebSocket, id_vehiculo: int) -> Optional[BrowserConnection]:
-        conns = self.browser_connections.get(id_vehiculo)
+        conns = self._operadores.get(id_vehiculo)
         if not conns:
             return None
         removed: Optional[BrowserConnection] = None
@@ -60,13 +73,13 @@ class ConnectionManager:
             else:
                 remaining.append(c)
         if remaining:
-            self.browser_connections[id_vehiculo] = remaining
+            self._operadores[id_vehiculo] = remaining
         else:
-            self.browser_connections.pop(id_vehiculo, None)
+            self._operadores.pop(id_vehiculo, None)
         return removed
 
     def has_other_guest_socket(self, id_vehiculo: int, id_sesion_invitado: int) -> bool:
-        for c in self.browser_connections.get(id_vehiculo, []):
+        for c in self._operadores.get(id_vehiculo, []):
             if c.id_sesion_invitado == id_sesion_invitado:
                 return True
         return False
@@ -79,7 +92,7 @@ class ConnectionManager:
         code: int = 4401,
         reason: str = "Sesión de invitado finalizada",
     ) -> None:
-        conns = list(self.browser_connections.get(id_vehiculo, []))
+        conns = list(self._operadores.get(id_vehiculo, []))
         for c in conns:
             if c.id_sesion_invitado == id_sesion_invitado:
                 self.disconnect_browser(c.websocket, id_vehiculo)
@@ -101,13 +114,13 @@ class ConnectionManager:
     ) -> List[int]:
         """Desconecta en vivo navegadores que perdieron permisos y devuelve los id_vehiculo afectados."""
         target_vids = (
-            [id_vehiculo] if id_vehiculo is not None else list(self.browser_connections.keys())
+            [id_vehiculo] if id_vehiculo is not None else list(self._operadores.keys())
         )
         affected: List[int] = []
         now_iso = datetime.now().isoformat()
 
         for vid in target_vids:
-            for c in list(self.browser_connections.get(vid, [])):
+            for c in list(self._operadores.get(vid, [])):
                 if id_usuario is not None and c.id_usuario != id_usuario:
                     continue
                 if roles is not None and c.rol not in roles:
@@ -150,7 +163,7 @@ class ConnectionManager:
         motivo: str = "",
     ) -> None:
         """Envía a los operadores conectados la lista actualizada de comandos (filtrada para INVITADO)."""
-        conns = list(self.browser_connections.get(id_vehiculo, []))
+        conns = list(self._operadores.get(id_vehiculo, []))
         if not conns:
             return
 
@@ -231,24 +244,24 @@ class ConnectionManager:
     # ------------------------------------------------------------------
     async def connect_device(self, websocket: WebSocket, id_vehiculo: int) -> None:
         await websocket.accept()
-        self.device_connections.setdefault(id_vehiculo, []).append(websocket)
+        self._dispositivos.setdefault(id_vehiculo, []).append(websocket)
 
     def disconnect_device(self, websocket: WebSocket, id_vehiculo: int) -> bool:
-        conns = self.device_connections.get(id_vehiculo)
+        conns = self._dispositivos.get(id_vehiculo)
         if not conns:
             return False
         remaining = [ws for ws in conns if ws is not websocket]
         if remaining:
-            self.device_connections[id_vehiculo] = remaining
+            self._dispositivos[id_vehiculo] = remaining
             return True
-        self.device_connections.pop(id_vehiculo, None)
+        self._dispositivos.pop(id_vehiculo, None)
         return False
 
     def is_device_connected(self, id_vehiculo: int) -> bool:
-        return bool(self.device_connections.get(id_vehiculo))
+        return bool(self._dispositivos.get(id_vehiculo))
 
     def browser_count(self, id_vehiculo: int) -> int:
-        return len(self.browser_connections.get(id_vehiculo, []))
+        return len(self._operadores.get(id_vehiculo, []))
 
     # ------------------------------------------------------------------
     # Broadcast tolerante a desconexiones
@@ -265,7 +278,7 @@ class ConnectionManager:
 
         if include_devices:
             dead_devices: List[WebSocket] = []
-            for ws in list(self.device_connections.get(id_vehiculo, [])):
+            for ws in list(self._dispositivos.get(id_vehiculo, [])):
                 try:
                     await ws.send_text(payload_text)
                 except Exception:
@@ -275,7 +288,7 @@ class ConnectionManager:
 
         if include_browsers:
             dead_browsers: List[WebSocket] = []
-            for client in list(self.browser_connections.get(id_vehiculo, [])):
+            for client in list(self._operadores.get(id_vehiculo, [])):
                 try:
                     await client.websocket.send_text(payload_text)
                 except Exception:
