@@ -72,6 +72,7 @@ def catalogo_publico_exhibicion():
            AND s.fecha_expiracion > CURRENT_TIMESTAMP
          WHERE v.activo = 1
            AND v.estado_comercial = 'EXHIBICION'
+           AND (v.id_modelo IS NULL OR m.activo = 1)
          ORDER BY v.id_vehiculo ASC
         """
     )

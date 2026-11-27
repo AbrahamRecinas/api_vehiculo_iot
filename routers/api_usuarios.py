@@ -2,10 +2,12 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from core.deps import require_roles
 from core.security import hash_password
+from routers.ws_rutas import cancelar_demo_si_activa
 from schemas.usuarios import UsuarioCreate, UsuarioUpdate
-from services import db_services
+from services import db_services, invitado_service
 from services.auditoria_service import registrar_auditoria
 from services.auth_service import CurrentUser
+from ws_manager import manager
 
 router = APIRouter(prefix="/api/usuarios", tags=["Usuarios y Clientes (ADMIN)"])
 
@@ -69,7 +71,7 @@ def crear_usuario(
 
 
 @router.post("/{id_usuario}/actualizar")
-def actualizar_usuario(
+async def actualizar_usuario(
     id_usuario: int,
     req: UsuarioUpdate,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
@@ -139,6 +141,21 @@ def actualizar_usuario(
     except Exception as exc:
         raise db_services.translate_mysql_error(exc)
 
+    if (not req.activo) or (req.rol != existente["rol"]):
+        affected_vids = await manager.close_matching_browsers(
+            id_usuario=id_usuario,
+            code=4403,
+            error_code="USUARIO_INACTIVO" if not req.activo else "ROL_CAMBIADO",
+            reason="Tu cuenta fue desactivada o tus permisos cambiaron.",
+        )
+        for vid in affected_vids:
+            await cancelar_demo_si_activa(vid)
+            await invitado_service.emitir_detener_hardware(
+                vid,
+                motivo="USUARIO_REVOCADO",
+                registrar_historial=False,
+            )
+
     registrar_auditoria(
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
@@ -157,7 +174,7 @@ def actualizar_usuario(
 
 
 @router.post("/{id_usuario}/desactivar")
-def desactivar_usuario(
+async def desactivar_usuario(
     id_usuario: int,
     current_user: CurrentUser = Depends(require_roles("ADMIN")),
 ):
@@ -178,6 +195,20 @@ def desactivar_usuario(
         "UPDATE usuarios SET activo = 0, token_version = token_version + 1 WHERE id_usuario = %s",
         (id_usuario,),
     )
+    affected_vids = await manager.close_matching_browsers(
+        id_usuario=id_usuario,
+        code=4403,
+        error_code="USUARIO_INACTIVO",
+        reason="Tu cuenta fue desactivada por administración.",
+    )
+    for vid in affected_vids:
+        await cancelar_demo_si_activa(vid)
+        await invitado_service.emitir_detener_hardware(
+            vid,
+            motivo="USUARIO_DESACTIVADO",
+            registrar_historial=False,
+        )
+
     registrar_auditoria(
         id_actor=current_user.id_usuario,
         rol_actor=current_user.rol,
