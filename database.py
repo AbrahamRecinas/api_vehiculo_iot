@@ -4,6 +4,7 @@ from typing import Any, Optional
 
 import mysql.connector
 from mysql.connector import pooling
+from mysql.connector.errors import PoolError
 
 from core.config import settings
 
@@ -43,7 +44,7 @@ class MySQLPoolManager:
             if not conn.is_connected():
                 conn.reconnect(attempts=2, delay=0)
             return conn
-        except pooling.PoolError:
+        except PoolError:
             # Si el pool está momentáneamente saturado, abrir conexión directa
             return mysql.connector.connect(
                 host=settings.DB_HOST,

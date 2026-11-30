@@ -66,7 +66,8 @@ class ComandoRepository(BaseRepository):
             "SELECT COALESCE(MAX(codigo), 99) AS max_cod FROM comandos WHERE id_vehiculo = %s",
             (id_vehiculo,),
         )
-        return max(100, int(row["max_cod"] or 99) + 1)
+        max_cod = int(row["max_cod"]) if row and row.get("max_cod") is not None else 99
+        return max(100, max_cod + 1)
 
     def obtener_comando_detener(self, id_vehiculo: int) -> Optional[Dict[str, Any]]:
         row = self._query_one(

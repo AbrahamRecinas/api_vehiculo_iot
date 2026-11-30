@@ -46,7 +46,7 @@ from domain import (
     InvitadoActor,
     PropietarioActor,
 )
-from main import GruaIoTApplication, app
+from main import GruaIoTApplication, RepositoryRegistry, ServiceRegistry, app
 from repositories import (
     AuditoriaRepository,
     BaseRepository,
@@ -317,7 +317,24 @@ class TestOOPArchitecture(unittest.TestCase):
     def test_application_assembler_exposes_fastapi_instance(self) -> None:
         assembled = GruaIoTApplication()
         self.assertEqual(len(assembled.controllers), 9)
+        self.assertIsInstance(assembled.repositories, RepositoryRegistry)
+        self.assertIsInstance(assembled.service_registry, ServiceRegistry)
+        self.assertEqual(len(assembled.services), 10)
         self.assertIs(app.router is not None, True)
+
+        class DummyService(BaseService):
+            @property
+            def nombre_servicio(self) -> str:
+                return "dummy"
+
+        dummy = DummyService()
+        # _NullAuditoria evita errores si no se inyecta AuditoriaService en pruebas aisladas
+        dummy._auditoria.registrar(
+            id_actor=None,
+            rol_actor="SISTEMA",
+            accion="TEST_NULL_AUDITORIA",
+            recurso_tipo="TEST",
+        )
 
 
 if __name__ == "__main__":

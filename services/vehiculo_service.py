@@ -249,7 +249,7 @@ class VehiculoService(BaseService):
         try:
             nuevo_id, comandos_clonados = self._vehiculo_repo.crear_con_capacidades(
                 nombre=req.nombre.strip(),
-                modelo_texto=modelo_texto or "",
+                modelo_texto=modelo_texto,
                 descripcion=req.descripcion,
                 microcontrolador=req.microcontrolador,
                 id_modelo=req.id_modelo,
@@ -304,7 +304,7 @@ class VehiculoService(BaseService):
             self._vehiculo_repo.actualizar_con_sp(
                 id_vehiculo=id_vehiculo,
                 nombre=req.nombre.strip(),
-                modelo_texto=modelo_texto or "",
+                modelo_texto=modelo_texto,
                 descripcion=req.descripcion,
                 microcontrolador=req.microcontrolador,
                 activo=req.activo,

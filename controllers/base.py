@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from enum import Enum
 from typing import Optional
 
 from fastapi import APIRouter
@@ -10,8 +12,9 @@ class BaseController(ABC):
     Encapsula el `APIRouter` de FastAPI y exige la definición explícita de rutas mediante `_register_routes()`.
     """
 
-    def __init__(self, *, prefix: str = "", tags: Optional[list[str]] = None) -> None:
-        self._router = APIRouter(prefix=prefix, tags=tags or [])
+    def __init__(self, *, prefix: str = "", tags: Optional[Sequence[str | Enum]] = None) -> None:
+        resolved_tags: Optional[list[str | Enum]] = list(tags) if tags is not None else None
+        self._router = APIRouter(prefix=prefix, tags=resolved_tags)
         self._register_routes()
 
     @property

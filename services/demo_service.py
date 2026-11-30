@@ -109,8 +109,9 @@ class DemoService(BaseService):
             accion="CREAR_DEMO",
         )
         actor = ActorFactory.desde_usuario(current_user)
+        tipo_solicitado = req.tipo or ("FABRICA" if current_user.rol == "ADMIN" else "PRIVADA")
 
-        if not actor.puede_crear_demo_tipo(req.tipo):
+        if not actor.puede_crear_demo_tipo(tipo_solicitado):
             if current_user.rol == "ADMIN":
                 await run_in_threadpool(
                     self._auditoria.registrar,
